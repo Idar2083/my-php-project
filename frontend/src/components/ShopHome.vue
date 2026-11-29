@@ -1,28 +1,50 @@
 <script setup>
 import hero from '../assets/pizza.webp'
 import drinks from '../assets/drinks.webp'
+import BrandMascot from './BrandMascot.vue'
 
-defineEmits(['browse'])
+defineEmits(['browse', 'news'])
 </script>
 
 <template>
-  <section class="home-content">
-    <div class="hero">
-      <img :src="hero" alt="" fetchpriority="high" class="hero-image">
+  <div class="home-content">
+    <section class="hero">
       <div class="hero-copy">
-        <h1 tabindex="-1">Pizza &amp; Drinks</h1>
-        <p>Пицца, напитки и повод собраться за одним столом.</p>
-        <button class="hero-cta" @click="$emit('browse', 'all')">Смотреть каталог <span aria-hidden="true">↗</span></button>
+        <p class="eyebrow">Pizza &amp; Drinks</p>
+        <h1 tabindex="-1">Встречаемся за пиццей</h1>
+        <p>Выбирайте блюда и напитки из меню, собирайте корзину и оформляйте заказ в удобном формате.</p>
+        <button class="hero-cta" @click="$emit('browse', 'all')">Перейти в каталог <span aria-hidden="true">↗</span></button>
       </div>
-    </div>
-    <nav class="home-categories" aria-label="Категории меню" aria-describedby="home-category-scope">
-      <button class="category-tile" @click="$emit('browse', 'pizza')">
-        <img :src="hero" alt=""><span>Пицца <span aria-hidden="true">↗</span></span>
-      </button>
-      <button class="category-tile" @click="$emit('browse', 'drink')">
-        <img :src="drinks" alt=""><span>Напитки <span aria-hidden="true">↗</span></span>
-      </button>
-      <p id="home-category-scope" class="muted">Категории фильтруют товары на текущей странице каталога.</p>
-    </nav>
-  </section>
+      <div class="hero-art" aria-hidden="true">
+        <img :src="hero" alt="" class="hero-image">
+        <BrandMascot size="hero" label="Орангутанг Pizza &amp; Drinks держит коробку с пиццей" />
+      </div>
+    </section>
+
+    <section class="home-section" aria-labelledby="home-categories-title">
+      <header class="section-heading"><div><p class="eyebrow">Меню</p><h2 id="home-categories-title">Выберите своё</h2></div>
+        <button class="text-button" @click="$emit('browse', 'all')">Всё меню <span aria-hidden="true">↗</span></button></header>
+      <nav class="home-categories" aria-label="Категории меню">
+        <button class="category-tile" @click="$emit('browse', 'pizza')">
+          <img :src="hero" alt=""><span>Пицца <span aria-hidden="true">↗</span></span>
+        </button>
+        <button class="category-tile" @click="$emit('browse', 'drink')">
+          <img :src="drinks" alt=""><span>Напитки <span aria-hidden="true">↗</span></span>
+        </button>
+        <button class="category-tile category-tile--text" @click="$emit('browse', 'snack')">
+          <span>Закуски <span aria-hidden="true">↗</span></span>
+        </button>
+        <button class="category-tile category-tile--text" @click="$emit('browse', 'dessert')">
+          <span>Десерты <span aria-hidden="true">↗</span></span>
+        </button>
+      </nav>
+    </section>
+
+    <section class="home-promo" aria-labelledby="home-promo-title">
+      <div><p class="eyebrow">Pizza &amp; Drinks</p><h2 id="home-promo-title">Будь в курсе новинок!</h2>
+        <p>Публикации и предложения магазина будут собраны в разделе новостей.</p>
+        <button class="secondary" @click="$emit('news')">К новостям <span aria-hidden="true">↗</span></button></div>
+      <BrandMascot size="promo" />
+    </section>
+  </div>
 </template>

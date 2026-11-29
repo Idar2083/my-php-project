@@ -21,7 +21,7 @@ const total = computed(() => totalAmount(props.items))
     <p v-if="loading" role="status">Обновляем корзину…</p>
     <div v-if="items && !items.length" class="state cart-empty">
       <span class="cart-icon" aria-hidden="true"></span>
-      <p>Корзина пуста. Выберите пиццу или напиток в каталоге.</p>
+      <p>Корзина пуста. Выберите товар в каталоге.</p>
       <button class="secondary" @click="$emit('catalog')">Перейти в каталог</button>
     </div>
     <div v-else-if="items?.length" class="cart-layout">

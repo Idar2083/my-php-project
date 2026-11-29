@@ -1,22 +1,19 @@
 <script setup>
-import { computed } from 'vue'
-import pizza from '../assets/pizza.webp'
-import drinks from '../assets/drinks.webp'
+import { ref, watch } from 'vue'
 
 const props = defineProps({ product: { type: Object, required: true } })
-const photo = computed(() => {
-  const category = props.product.category?.trim().toLowerCase()
-  if (category === 'pizza') return pizza
-  if (category === 'drink') return drinks
-  return null
-})
+const failed = ref(false)
+
+watch(() => props.product.image_url, () => { failed.value = false })
 </script>
 
 <template>
   <figure class="product-photo">
-    <div class="product-photo-frame">
-      <img v-if="photo" :src="photo" alt="" loading="lazy" decoding="async">
+    <div v-if="product.image_url && !failed" class="product-photo-frame">
+      <img :src="product.image_url" :alt="`Фотография товара «${product.name}»`" loading="lazy" @error="failed = true">
     </div>
-    <figcaption v-if="photo" class="product-photo-caption">Иллюстрация категории</figcaption>
+    <div v-else class="product-photo-frame product-photo-missing" role="img" :aria-label="failed ? `Не удалось загрузить фотографию товара «${product.name}»` : `Фотография товара «${product.name}» пока не добавлена`">
+      <span aria-hidden="true">{{ failed ? 'Не удалось загрузить фотографию' : 'Фото товара не добавлено' }}</span>
+    </div>
   </figure>
 </template>

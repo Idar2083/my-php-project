@@ -50,7 +50,45 @@ async function login(role = 'user') {
 }
 
 describe('storefront navigation', () => {
-  it('labels the page filter and keeps the home selection independent of catalog pagination', async () => {
+  it('shows the four primary links, honest empty news state, and the about page', async () => {
+    vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage())))
+    wrapper = mount(App)
+    await flushPromises()
+    for (const link of ['Главная', 'Каталог', 'Новости', 'О нас', 'Войти', 'Регистрация']) {
+      expect(wrapper.text()).toContain(link)
+    }
+    await click('Новости')
+    expect(wrapper.get('.info-empty').text()).toContain('Публикаций пока нет')
+    await click('О нас')
+    expect(wrapper.get('.about-grid').text()).toContain('Получение заказа')
+  })
+
+  it('searches and sorts the complete multi-page product list', async () => {
+    const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад', price: 7 }
+    const fetch = vi.fn(async url => {
+      if (url.endsWith('/me')) return reply({}, 401)
+      if (url.endsWith('page=1')) return reply(productPage([product], { per_page: 1, last_page: 2, total: 2 }))
+      if (url.endsWith('page=2')) return reply(productPage([drink], { current_page: 2, per_page: 1, last_page: 2, total: 2 }))
+      throw new Error(`Unexpected request ${url}`)
+    })
+    vi.stubGlobal('fetch', fetch)
+    wrapper = mount(App)
+    await flushPromises()
+    await click('Каталог')
+    await flushPromises()
+    expect(wrapper.get('.count').text()).toContain('2 товаров')
+    await wrapper.get('[name="product-search"]').setValue('лимонад')
+    expect(wrapper.findAll('.product-body h2').map(node => node.text())).toEqual([drink.name])
+    await wrapper.get('[name="product-search"]').setValue('')
+    await wrapper.get('[name="product-sort"]').setValue('price-asc')
+    expect(wrapper.findAll('.product-body h2').map(node => node.text())).toEqual([drink.name])
+    await click('Далее')
+    expect(wrapper.findAll('.product-body h2').map(node => node.text())).toEqual([product.name])
+    expect(fetch.mock.calls.filter(([url]) => url.includes('/products')).map(([url]) => url))
+      .toEqual(['/api/products?page=1', '/api/products?page=2'])
+  })
+
+  it('filters categories across catalog pages and keeps the selection on navigation', async () => {
     const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад' }
     const fetch = vi.fn(async url => {
       if (url.endsWith('/me')) return reply({}, 401)
@@ -62,14 +100,10 @@ describe('storefront navigation', () => {
     wrapper = mount(App)
     await flushPromises()
 
-    expect(wrapper.get('#home-category-scope').text()).toContain('на текущей странице каталога')
     expect(wrapper.get('#store-menu article h2').text()).toBe(product.name)
-    await wrapper.get('.home-categories button:last-of-type').trigger('click')
+    await wrapper.get('.home-categories button:nth-of-type(2)').trigger('click')
     await flushPromises()
-    expect(wrapper.get('#category-scope').text()).toBe('Фильтр по текущей странице каталога')
-    expect(wrapper.get('.menu-results .state').text()).toContain('Проверьте другие страницы каталога')
-    await click('Далее')
-    expect(wrapper.get('.count').text()).toContain('В категории на странице 2: 1')
+    expect(wrapper.get('.menu-results .count').text()).toContain('Найдено: 1')
     expect(wrapper.get('#store-menu article h2').text()).toBe(drink.name)
 
     await click('Главная')
@@ -80,16 +114,50 @@ describe('storefront navigation', () => {
       .toEqual(['/api/products?page=1', '/api/products?page=2'])
   })
 
-  it('uses the same visible category illustration label in the catalog and cart', async () => {
+  it('does not present category art as an individual product photo in the catalog and cart', async () => {
     vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage())))
     wrapper = mount(App)
     await flushPromises()
     await click('Каталог')
-    expect(wrapper.get('.product-photo figcaption').text()).toBe('Иллюстрация категории')
+    expect(wrapper.find('.product-photo figcaption').exists()).toBe(false)
+    expect(wrapper.get('.product-photo-frame').text()).toBe('Фото товара не добавлено')
     await click('В корзину')
     await vi.waitFor(() => expect(wrapper.get('.cart-link').text()).toBe('Корзина (1)'))
     await click('Корзина')
-    expect(wrapper.get('.cart-line .product-photo figcaption').text()).toBe('Иллюстрация категории')
+    expect(wrapper.get('.cart-line .product-photo-frame').text()).toBe('Фото товара не добавлено')
+  })
+
+  it('passes the API image_url to the catalog photo and keeps the placeholder on load error', async () => {
+    const imageUrl = '/api/products/7/image/0123456789abcdef'
+    const productWithImage = { ...product, image_url: imageUrl }
+    vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage([productWithImage]))))
+    wrapper = mount(App)
+    await flushPromises()
+    await click('Каталог')
+
+    const image = wrapper.get('#store-menu .product-photo img')
+    expect(image.attributes('src')).toBe(imageUrl)
+    expect(image.attributes('alt')).toContain(productWithImage.name)
+    await image.trigger('error')
+    expect(wrapper.get('#store-menu .product-photo-missing').text()).toContain('Не удалось загрузить фотографию')
+  })
+
+  it('displays drink volume separately from food mass', async () => {
+    const pizza = { ...product, weight_g: 550 }
+    const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад', weight_g: null, volume_ml: 330 }
+    vi.stubGlobal('fetch', vi.fn(async url => {
+      if (url.endsWith('/me')) return reply({}, 401)
+      return reply(productPage([pizza, drink]))
+    }))
+    wrapper = mount(App)
+    await flushPromises()
+    await click('Каталог')
+
+    const cards = wrapper.findAll('#store-menu .product-body')
+    expect(cards[0].text()).toContain('Масса: 550 г')
+    await wrapper.get('[aria-label="Категории"] button:nth-of-type(3)').trigger('click')
+    expect(wrapper.get('#store-menu .product-body').text()).toContain('Объём: 330 мл')
+    expect(wrapper.get('#store-menu .product-body').text()).not.toContain('Масса:')
   })
 
   it('resets catalog scroll from the home page and restores it from the cart', async () => {
@@ -107,7 +175,7 @@ describe('storefront navigation', () => {
       expect(scrolling.scrollTop).toBe(640)
 
       await click('Главная')
-      await click('Смотреть каталог ↗')
+      await wrapper.get('.hero-cta').trigger('click')
       expect(scrolling.scrollTop).toBe(0)
       expect(document.activeElement).toBe(wrapper.get('#store-menu h1').element)
     } finally {
@@ -260,7 +328,7 @@ describe('buyer and administrator UI', () => {
     window.dispatchEvent(new StorageEvent('storage', { key: 'pizza.session.changed', newValue: 'new-account' }))
     if (resolveCheck) resolveCheck(reply(buyer))
     if (finishImport) finishImport(phase === 'late error' ? reply({}, 401) : reply({ data: cart }))
-    await vi.waitFor(() => expect(wrapper.get('.account-name').text()).toBe('Next buyer'))
+    await vi.waitFor(() => expect(wrapper.get('.account-name').text()).toContain('Next buyer'))
     await click('Корзина')
     await vi.waitFor(() => expect(wrapper.get('.guest-transfer output').text()).toBe('1'))
     expect(fetch.mock.calls.filter(([url]) => url.endsWith('/cart/import')))

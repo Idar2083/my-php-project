@@ -10,6 +10,9 @@ import OrdersView from './components/OrdersView.vue'
 import RequestError from './components/RequestError.vue'
 import { useServerCart } from './useServerCart.js'
 import ShopHeader from './components/ShopHeader.vue'
+import NewsPage from './components/NewsPage.vue'
+import AboutPage from './components/AboutPage.vue'
+import BrandMascot from './components/BrandMascot.vue'
 import PaymentOrderView from './components/PaymentOrderView.vue'
 import { redirectToPayment } from './paymentNavigation.js'
 import OrderDetails from './components/OrderDetails.vue'
@@ -474,17 +477,19 @@ async function logout() {
       <p v-if="storageWarning" class="notice warning" role="status">{{ storageWarning }}</p>
     </div>
     <main id="shop-main">
-      <ShopHome v-if="view === 'home'" @browse="openCategory" />
+      <ShopHome v-if="view === 'home'" @browse="openCategory" @news="navigate('news')" />
       <KeepAlive>
         <Catalog v-if="view === 'catalog' || view === 'home'" :featured="view === 'home'" v-model:category="category"
           @browse="openCategory" :busy="locked || restoring || adding || (!!user && server.loading.value)"
           :items="shownItems" :feedback="catalogFeedback" @add="addProduct" @cart="navigate('cart')" />
       </KeepAlive>
       <div v-if="view === 'home'" class="home-info" aria-label="Как устроен магазин">
-        <div><strong>Корзина без регистрации</strong><p class="muted">Соберите заказ и войдите, когда будете готовы его оформить.</p></div>
-        <div><strong>Доставка или самовывоз</strong><p class="muted">Выберите доступный способ получения при оформлении.</p></div>
-        <div><strong>Заказы в одном месте</strong><p class="muted">Проверяйте состав и актуальный статус в личном кабинете.</p></div>
+        <div><span class="about-number">01</span><strong>Соберите корзину</strong><p class="muted">Добавляйте товары в гостевую корзину без входа.</p></div>
+        <div><span class="about-number">02</span><strong>Выберите получение</strong><p class="muted">Доступный вариант будет показан при оформлении.</p></div>
+        <div><span class="about-number">03</span><strong>Следите за заказом</strong><p class="muted">История и статусы доступны после входа в аккаунт.</p></div>
       </div>
+      <NewsPage v-else-if="view === 'news'" />
+      <AboutPage v-else-if="view === 'about'" />
       <AuthForm v-if="view === 'login' || view === 'register'" :key="view" v-model:email="email"
         :register="view === 'register'" :checkout="checkoutPending"
         @switch="navigate(view === 'register' ? 'login' : 'register')" @authenticated="authenticated" @busy="busy = $event" />
@@ -526,12 +531,31 @@ async function logout() {
     </main>
     <footer class="shop-footer">
       <div class="footer-inner">
-        <a href="#home" class="brand" @click.prevent="navigate('home')"><span class="brand-mark" aria-hidden="true"></span>Pizza &amp; Drinks</a>
-        <nav aria-label="Разделы в подвале">
-          <button class="footer-link" @click="navigate('home')">На главную</button>
-          <button class="footer-link" @click="openCategory('all')">Открыть меню</button>
+        <div class="footer-brand">
+          <a href="#home" class="brand" @click.prevent="navigate('home')"><span class="brand-mark" aria-hidden="true"></span>Pizza &amp; Drinks</a>
+          <p>Пицца, напитки и меню магазина в одном месте.</p>
+        </div>
+        <nav aria-label="Разделы сайта" class="footer-column">
+          <strong>Магазин</strong>
+          <button class="footer-link" @click="navigate('home')">Главная</button>
+          <button class="footer-link" @click="openCategory('all')">Каталог</button>
+          <button class="footer-link" @click="navigate('news')">Новости</button>
+          <button class="footer-link" @click="navigate('about')">О нас</button>
         </nav>
+        <nav aria-label="Категории меню" class="footer-column">
+          <strong>Категории</strong>
+          <button class="footer-link" @click="openCategory('pizza')">Пицца</button>
+          <button class="footer-link" @click="openCategory('drink')">Напитки</button>
+          <button class="footer-link" @click="openCategory('snack')">Закуски</button>
+          <button class="footer-link" @click="openCategory('dessert')">Десерты</button>
+        </nav>
+        <div class="footer-aside">
+          <p>Способ получения и доступные способы оплаты показываются при оформлении.</p>
+          <p class="footer-muted">Контакты и социальные сети не настроены.</p>
+          <BrandMascot size="footer" />
+        </div>
       </div>
+      <p class="footer-bottom">© Pizza &amp; Drinks</p>
     </footer>
   </div>
 </template>
