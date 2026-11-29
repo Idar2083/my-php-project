@@ -25,12 +25,14 @@ x-app-production-environment: &app-production-environment
   DB_USERNAME: ${DB_USERNAME:?Set DB_USERNAME for production}
   DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD for production}
 
-  AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER for production}
-  AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD for production}
   AWS_DEFAULT_REGION: us-east-1
   AWS_BUCKET: ${MINIO_BUCKET:?Set MINIO_BUCKET for production}
   AWS_ENDPOINT: http://minio:9000
   AWS_USE_PATH_STYLE_ENDPOINT: "true"
+
+x-storage-app-environment: &storage-app-environment
+  AWS_ACCESS_KEY_ID: ${MINIO_APP_USER:?Set MINIO_APP_USER for production}
+  AWS_SECRET_ACCESS_KEY: ${MINIO_APP_PASSWORD:?Set MINIO_APP_PASSWORD for production}
 
 x-yookassa-environment: &yookassa-environment
   YOOKASSA_ISOLATED_TEST_ENVIRONMENT: "false"
@@ -52,7 +54,7 @@ services:
       dockerfile: docker/php/Dockerfile
       target: prod
     environment:
-      <<: [*app-production-environment, *yookassa-environment]
+      <<: [*app-production-environment, *storage-app-environment, *yookassa-environment]
     restart: unless-stopped
     volumes: !reset []
     healthcheck:
@@ -74,6 +76,8 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   report-worker:
     healthcheck:
@@ -93,7 +97,7 @@ services:
     command:
       - /usr/local/bin/entrypoint.worker.sh
     environment:
-      <<: *app-production-environment
+      <<: [*app-production-environment, *storage-app-environment]
     restart: unless-stopped
     volumes: !reset []
     depends_on:
@@ -105,6 +109,8 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   outbox-worker:
     healthcheck:
@@ -263,6 +269,8 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER for production}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD for production}
       MINIO_BUCKET: ${MINIO_BUCKET:?Set MINIO_BUCKET for production}
+      MINIO_APP_USER: ${MINIO_APP_USER:?Set MINIO_APP_USER for production}
+      MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:?Set MINIO_APP_PASSWORD for production}
 
 volumes:
   pg_data_prod:

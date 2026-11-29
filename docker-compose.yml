@@ -65,8 +65,12 @@ services:
         RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
         RABBITMQ_VHOST: /
 
-        MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-        MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+        AWS_ACCESS_KEY_ID: ${MINIO_APP_USER:?Set MINIO_APP_USER for the application}
+        AWS_SECRET_ACCESS_KEY: ${MINIO_APP_PASSWORD:?Set MINIO_APP_PASSWORD for the application}
+        AWS_DEFAULT_REGION: us-east-1
+        AWS_BUCKET: ${MINIO_BUCKET}
+        AWS_ENDPOINT: http://minio:9000
+        AWS_USE_PATH_STYLE_ENDPOINT: "true"
         MINIO_BUCKET: ${MINIO_BUCKET}
     restart: unless-stopped
     volumes:
@@ -87,6 +91,8 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   nginx:
     image: nginx:1.25-alpine
@@ -188,18 +194,76 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
       MINIO_BUCKET: ${MINIO_BUCKET}
+      MINIO_APP_USER: ${MINIO_APP_USER:?Set MINIO_APP_USER for the application}
+      MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:?Set MINIO_APP_PASSWORD for the application}
+      MINIO_APP_POLICY_TEMPLATE: >-
+        {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::__BUCKET__"],"Condition":{"StringLike":{"s3:prefix":["reports/*","product-images/*"]}}},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:AbortMultipartUpload"],"Resource":["arn:aws:s3:::__BUCKET__/reports/*"]},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:AbortMultipartUpload","s3:DeleteObject"],"Resource":["arn:aws:s3:::__BUCKET__/product-images/*"]}]}
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -e
 
+        case "$${MINIO_BUCKET}" in
+          ''|*[!a-z0-9.-]*) echo "MinIO bucket name is invalid." >&2; exit 1 ;;
+        esac
+        if [ "$${MINIO_APP_USER}" = "$${MINIO_ROOT_USER}" ] || [ "$${MINIO_APP_PASSWORD}" = "$${MINIO_ROOT_PASSWORD}" ]; then
+          echo "MinIO application identity must be distinct from root credentials." >&2
+          exit 1
+        fi
+        policy_file=/tmp/pizza-application-policy.json
+        trap 'rm -f "$$policy_file"' EXIT
+        printf '%s' "$${MINIO_APP_POLICY_TEMPLATE}" | sed "s/__BUCKET__/$${MINIO_BUCKET}/g" > "$$policy_file"
+
         mc alias set local http://minio:9000 \
           "$${MINIO_ROOT_USER}" \
-          "$${MINIO_ROOT_PASSWORD}"
+          "$${MINIO_ROOT_PASSWORD}" >/dev/null 2>&1 || { echo "MinIO admin authentication failed." >&2; exit 1; }
+
+        identity_file=/tmp/pizza-application-user-info.txt
+        trap 'rm -f "$$policy_file" "$$identity_file"' EXIT
+        if ! mc admin user info local "$${MINIO_APP_USER}" > "$$identity_file" 2>/dev/null; then
+          mc admin user add local "$${MINIO_APP_USER}" "$${MINIO_APP_PASSWORD}" >/dev/null 2>&1 || { echo "MinIO application identity creation failed." >&2; exit 1; }
+          mc admin user info local "$${MINIO_APP_USER}" > "$$identity_file" 2>/dev/null || { echo "MinIO application identity inspection failed." >&2; exit 1; }
+        fi
+
+        policy_count=$$(grep -c '^PolicyName:' "$$identity_file" || true)
+        status_count=$$(grep -c '^Status:' "$$identity_file" || true)
+        members_count=$$(grep -c '^MemberOf:' "$$identity_file" || true)
+        identity_policy=$$(sed -n 's/^PolicyName: //p' "$$identity_file")
+        identity_status=$$(sed -n 's/^Status: //p' "$$identity_file")
+        identity_members=$$(sed -n 's/^MemberOf: //p' "$$identity_file")
+        if [ "$$policy_count" -ne 1 ] || [ "$$status_count" -ne 1 ] || [ "$$members_count" -ne 1 ] || [ "$$identity_status" != enabled ] || [ "$$identity_members" != '[]' ]; then
+          echo "MinIO application identity has unexpected status or group permissions." >&2
+          exit 1
+        fi
+        case "$$identity_policy" in
+          '') attach_application_policy=true ;;
+          pizza-application-storage) attach_application_policy=false ;;
+          *) echo "MinIO application identity has unexpected policy permissions." >&2; exit 1 ;;
+        esac
 
         mc mb --ignore-existing \
-          "local/$${MINIO_BUCKET}"
+          "local/$${MINIO_BUCKET}" >/dev/null 2>&1 || { echo "MinIO bucket initialization failed." >&2; exit 1; }
+
+        mc admin policy create local pizza-application-storage "$$policy_file" >/dev/null 2>&1 || { echo "MinIO application policy setup failed." >&2; exit 1; }
+        if [ "$$attach_application_policy" = true ]; then
+          mc admin policy attach local pizza-application-storage --user "$${MINIO_APP_USER}" >/dev/null 2>&1 || { echo "MinIO application policy assignment failed." >&2; exit 1; }
+        fi
+
+        mc admin user info local "$${MINIO_APP_USER}" > "$$identity_file" 2>/dev/null || { echo "MinIO application identity inspection failed." >&2; exit 1; }
+        policy_count=$$(grep -c '^PolicyName:' "$$identity_file" || true)
+        status_count=$$(grep -c '^Status:' "$$identity_file" || true)
+        members_count=$$(grep -c '^MemberOf:' "$$identity_file" || true)
+        identity_policy=$$(sed -n 's/^PolicyName: //p' "$$identity_file")
+        identity_status=$$(sed -n 's/^Status: //p' "$$identity_file")
+        identity_members=$$(sed -n 's/^MemberOf: //p' "$$identity_file")
+        if [ "$$policy_count" -ne 1 ] || [ "$$status_count" -ne 1 ] || [ "$$members_count" -ne 1 ] || [ "$$identity_policy" != pizza-application-storage ] || [ "$$identity_status" != enabled ] || [ "$$identity_members" != '[]' ]; then
+          echo "MinIO application identity permissions could not be verified." >&2
+          exit 1
+        fi
+
+        mc alias set application http://minio:9000 "$${MINIO_APP_USER}" "$${MINIO_APP_PASSWORD}" >/dev/null 2>&1 || { echo "MinIO application credentials are invalid." >&2; exit 1; }
+        mc ls "application/$${MINIO_BUCKET}/reports/" >/dev/null 2>&1 || { echo "MinIO application policy verification failed." >&2; exit 1; }
 
 volumes:
   pg_data:
