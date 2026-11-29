@@ -21,13 +21,18 @@ class Product extends Model
         'description',
         'price',
         'weight',
+        'weight_g',
         'category',
+        'volume_ml',
+        'image_path',
     ];
 
     protected function casts(): array
     {
         return [
             'weight' => 'decimal:3',
+            'weight_g' => 'integer',
+            'volume_ml' => 'integer',
         ];
     }
 

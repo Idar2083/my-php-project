@@ -19,11 +19,14 @@ return [
     'categories' => [
         'pizza' => 'pizza',
         'drink' => 'drink',
+        'snack' => 'snack',
+        'dessert' => 'dessert',
     ],
 
     'cart' => [
         'empty' => 'The cart must contain at least one product.',
         'max_items' => 'The maximum number of :category items in the cart is :limit.',
+        'max_total_items' => 'The cart cannot contain more than :max items.',
         'unsupported_category' => 'Unsupported product category.',
     ],
 

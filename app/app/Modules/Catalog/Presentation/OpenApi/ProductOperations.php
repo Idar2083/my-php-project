@@ -42,6 +42,9 @@ use OpenApi\Attributes as OA;
                                 'category' => 'pizza',
                                 'description' => 'Test product',
                                 'weight' => '0.550',
+                                'weight_g' => null,
+                                'volume_ml' => null,
+                                'image_url' => null,
                             ]],
                             'links' => [
                                 'first' => '/api/products?page=1',

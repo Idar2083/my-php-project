@@ -77,6 +77,29 @@ final class CreateOrderTest extends TestCase
         $this->assertDatabaseCount('order_items', 2);
     }
 
+    public function test_snacks_and_desserts_can_be_added_to_cart_and_snapshotted_in_order(): void
+    {
+        $snack = Product::factory()->create(['name' => 'Картофель фри', 'category' => 'snack', 'price' => 250]);
+        $dessert = Product::factory()->create(['name' => 'Чизкейк', 'category' => 'dessert', 'price' => 400]);
+
+        $this->postJson('/api/cart/items', ['product_id' => $snack->id, 'quantity' => 2])->assertOk();
+        $this->postJson('/api/cart/items', ['product_id' => $dessert->id, 'quantity' => 1])->assertOk();
+        $this->createOrder()->assertCreated()->assertJsonPath('data.total_price', '900.00');
+
+        $this->assertDatabaseHas('order_items', [
+            'product_id' => $snack->id,
+            'product_name' => 'Картофель фри',
+            'quantity' => 2,
+            'price' => 250,
+        ]);
+        $this->assertDatabaseHas('order_items', [
+            'product_id' => $dessert->id,
+            'product_name' => 'Чизкейк',
+            'quantity' => 1,
+            'price' => 400,
+        ]);
+    }
+
     public function test_cannot_create_order_without_cart(): void
     {
         $this->createOrder()

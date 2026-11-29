@@ -21,6 +21,8 @@ class Cart extends Model
 
     public const int MAX_DRINKS = 20;
 
+    public const int MAX_ITEMS = 30;
+
     protected $fillable = [
         'user_id',
     ];

@@ -59,6 +59,20 @@ final class CartValidationTest extends TestCase
         $this->assertDatabaseCount('cart_items', 0);
     }
 
+    public function test_new_categories_share_the_existing_total_cart_limit(): void
+    {
+        $snack = $this->createProduct('Картофель фри', 'snack');
+        $dessert = $this->createProduct('Чизкейк', 'dessert');
+
+        $this->auth()->postJson('/api/cart/items', ['product_id' => $snack->id, 'quantity' => 20])->assertOk();
+        $this->auth()->postJson('/api/cart/items', ['product_id' => $dessert->id, 'quantity' => 10])->assertOk();
+        $this->auth()->postJson('/api/cart/items', ['product_id' => $snack->id, 'quantity' => 1])
+            ->assertUnprocessable()->assertJsonValidationErrors('quantity');
+
+        $this->assertDatabaseHas('cart_items', ['product_id' => $snack->id, 'quantity' => 20]);
+        $this->assertDatabaseHas('cart_items', ['product_id' => $dessert->id, 'quantity' => 10]);
+    }
+
     public function test_cannot_exceed_pizza_limit_with_different_products(): void
     {
         $pepperoni = $this->createProduct(

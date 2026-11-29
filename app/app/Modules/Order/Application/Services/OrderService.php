@@ -21,8 +21,6 @@ use Illuminate\Validation\ValidationException;
 
 class OrderService
 {
-    private const int MAX_ORDER_ITEMS = 30;
-
     public function create(User $user, AddressDto $address, ?string $expectedCart = null, bool $holdCart = false): Order
     {
         return DB::transaction(function () use ($user, $address, $expectedCart, $holdCart): Order {
@@ -45,11 +43,11 @@ class OrderService
 
             $totalItems = (int) $cart->items->sum('quantity');
 
-            if ($totalItems > self::MAX_ORDER_ITEMS) {
+            if ($totalItems > Cart::MAX_ITEMS) {
                 throw ValidationException::withMessages([
                     'cart' => [
                         __('api.order.max_items', [
-                            'max' => self::MAX_ORDER_ITEMS,
+                            'max' => Cart::MAX_ITEMS,
                         ]),
                     ],
                 ]);

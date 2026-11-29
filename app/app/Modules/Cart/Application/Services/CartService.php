@@ -190,40 +190,50 @@ class CartService
         int $newQuantity,
         ?int $excludedItemId = null,
     ): void {
+        // The existing category caps remain unchanged. New categories share the
+        // order's existing 30-item ceiling instead of receiving invented caps.
         $category = ProductCategory::fromLabel($product->category);
-        $query = CartItem::query()
+        if ($category === null) {
+            throw ValidationException::withMessages([
+                'product_id' => [__('api.cart.unsupported_category')],
+            ]);
+        }
+
+        $categoryQuery = CartItem::query()
             ->where('cart_id', $cart->id)
             ->whereHas('product', static function ($query) use ($category): void {
-                $query->whereRaw('LOWER(TRIM(category)) = ?', [$category?->value]);
+                $query->whereRaw('LOWER(TRIM(category)) = ?', [$category->value]);
             });
 
         if ($excludedItemId !== null) {
-            $query->where('id', '!=', $excludedItemId);
+            $categoryQuery->where('id', '!=', $excludedItemId);
         }
 
-        $currentQuantity = (int) $query->sum('quantity');
-        $totalQuantity = $currentQuantity + $newQuantity;
-
-        $limit = match ($category) {
+        $categoryLimit = match ($category) {
             ProductCategory::PIZZA => Cart::MAX_PIZZAS,
             ProductCategory::DRINK => Cart::MAX_DRINKS,
-            default => throw ValidationException::withMessages([
-                'product_id' => [
-                    __('api.cart.unsupported_category'),
-                ],
-            ]),
+            ProductCategory::SNACK, ProductCategory::DESSERT => null,
         };
 
-        if ($totalQuantity > $limit) {
+        if ($categoryLimit !== null && (int) $categoryQuery->sum('quantity') + $newQuantity > $categoryLimit) {
             throw ValidationException::withMessages([
                 'quantity' => [
                     __('api.cart.max_items', [
-                        'category' => __(
-                            'api.categories.' . $product->category,
-                        ),
-                        'limit' => $limit,
+                        'category' => __('api.categories.' . $product->category),
+                        'limit' => $categoryLimit,
                     ]),
                 ],
+            ]);
+        }
+
+        $cartItems = CartItem::query()->where('cart_id', $cart->id);
+        if ($excludedItemId !== null) {
+            $cartItems->where('id', '!=', $excludedItemId);
+        }
+
+        if ((int) $cartItems->sum('quantity') + $newQuantity > Cart::MAX_ITEMS) {
+            throw ValidationException::withMessages([
+                'quantity' => [__('api.cart.max_total_items', ['max' => Cart::MAX_ITEMS])],
             ]);
         }
     }

@@ -9,7 +9,7 @@ use OpenApi\Attributes as OA;
 #[OA\Post(
     path: '/api/cart/items',
     operationId: 'addCartItem',
-    description: 'Adds to the authenticated user cart and returns the entire cart. Repeating the request increases the existing item quantity, so this operation is not idempotent. Category totals across all products are limited to 10 pizza items and 20 drink items. Product categories are matched case-insensitively after trimming spaces. Only pizza and drink are supported. Send Accept: application/json for JSON error responses. Accept-Language selects English or Russian error messages; examples use English.',
+    description: 'Adds to the authenticated user cart and returns the entire cart. Repeating the request increases the existing item quantity, so this operation is not idempotent. Supported categories are pizza, drink, snack, and dessert. Pizza totals are limited to 10 and drink totals to 20; all cart categories together are limited to 30 items. Category labels are matched case-insensitively after trimming spaces. Send Accept: application/json for JSON error responses. Accept-Language selects English or Russian error messages; examples use English.',
     summary: 'Add a product to the cart',
     security: [['bearerAuth' => []]],
     requestBody: new OA\RequestBody(
@@ -38,6 +38,9 @@ use OpenApi\Attributes as OA;
                                 'category' => 'pizza',
                                 'description' => 'Test product',
                                 'weight' => '0.550',
+                                'weight_g' => null,
+                                'volume_ml' => null,
+                                'image_url' => null,
                             ],
                         ]],
                     ],
@@ -69,6 +72,11 @@ use OpenApi\Attributes as OA;
                         example: 'drinkLimit',
                         summary: 'Total drink quantity exceeds 20',
                         value: ['message' => 'The maximum number of drink items in the cart is 20.', 'errors' => ['quantity' => ['The maximum number of drink items in the cart is 20.']]],
+                    ),
+                    new OA\Examples(
+                        example: 'cartLimit',
+                        summary: 'Total cart quantity exceeds 30',
+                        value: ['message' => 'The cart cannot contain more than 30 items.', 'errors' => ['quantity' => ['The cart cannot contain more than 30 items.']]],
                     ),
                     new OA\Examples(
                         example: 'unsupportedCategory',

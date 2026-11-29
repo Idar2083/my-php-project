@@ -8,14 +8,17 @@ use OpenApi\Attributes as OA;
 
 #[OA\Schema(
     schema: 'Product',
-    required: ['id', 'name', 'price', 'category', 'description', 'weight'],
+    required: ['id', 'name', 'price', 'category', 'description', 'weight', 'weight_g', 'volume_ml', 'image_url'],
     properties: [
         new OA\Property(property: 'id', type: 'integer', example: 1),
         new OA\Property(property: 'name', type: 'string', example: 'Pepperoni'),
         new OA\Property(property: 'price', type: 'number', example: 500),
-        new OA\Property(property: 'category', type: 'string', example: 'pizza'),
+        new OA\Property(property: 'category', type: 'string', enum: ['pizza', 'drink', 'snack', 'dessert'], example: 'pizza'),
         new OA\Property(property: 'description', type: 'string', example: 'Test product', nullable: true),
-        new OA\Property(property: 'weight', description: 'Decimal serialized as a string with three decimal places.', type: 'string', example: '0.550'),
+        new OA\Property(property: 'weight', description: 'Legacy decimal kilogram value, retained for API compatibility; null when only drink volume is known.', type: 'string', example: '0.550', nullable: true),
+        new OA\Property(property: 'weight_g', description: 'Food mass in grams, stored without converting legacy weight values.', type: 'integer', example: 550, nullable: true),
+        new OA\Property(property: 'volume_ml', description: 'Drink volume in millilitres, when known.', type: 'integer', example: 330, nullable: true),
+        new OA\Property(property: 'image_url', description: 'Public application URL that streams a private product image object; null when no image is set.', type: 'string', nullable: true),
     ],
     type: 'object',
 )]
