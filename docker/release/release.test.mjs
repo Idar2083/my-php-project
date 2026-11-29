@@ -193,6 +193,12 @@ test('release Compose removes builds/frontend and preserves production runtime c
   const release = JSON.parse(result.stdout)
   assert.deepEqual(release.services['outbox-worker'].command, ['php', 'artisan', 'outbox:process', '--worker'])
   assert.deepEqual(release.services['report-scheduler'].command, ['php', '/usr/local/bin/scheduler.php'])
+  const [method, executable, option, code] = release.services['report-scheduler'].healthcheck.test
+  assert.deepEqual([method, executable, option], ['CMD', 'php', '-r'])
+  const php = code.replaceAll('$$', '$')
+  assert.match(php, /as \$pid\) \{ \$args =/)
+  assert.ok(php.includes('/proc/$pid/cmdline'))
+  assert.ok(php.includes('in_array("queue:work", $args, true) && in_array("--queue=payments", $args, true)'))
   for (const service of ['outbox-worker', 'report-scheduler']) {
     assert.equal(release.services[service].stop_grace_period, '1m10s')
     assert.equal(Object.hasOwn(release.services[service], 'stop_signal'), false)

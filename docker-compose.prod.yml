@@ -147,7 +147,7 @@ services:
         - CMD
         - php
         - -r
-        - 'if (str_replace("\0", " ", file_get_contents("/proc/1/cmdline")) !== "php /usr/local/bin/scheduler.php ") exit(1); foreach (explode(" ", trim(file_get_contents("/proc/1/task/1/children"))) as $pid) { $args = explode("\0", (string) @file_get_contents("/proc/$pid/cmdline")); if (in_array("queue:work", $args, true) && in_array("--queue=payments", $args, true)) exit(0); } exit(1);'
+        - 'if (str_replace("\0", " ", file_get_contents("/proc/1/cmdline")) !== "php /usr/local/bin/scheduler.php ") exit(1); foreach (explode(" ", trim(file_get_contents("/proc/1/task/1/children"))) as $$pid) { $$args = explode("\0", (string) @file_get_contents("/proc/$$pid/cmdline")); if (in_array("queue:work", $$args, true) && in_array("--queue=payments", $$args, true)) exit(0); } exit(1);'
       interval: 5s
       timeout: 3s
       retries: 5
