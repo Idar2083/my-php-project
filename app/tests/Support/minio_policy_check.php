@@ -38,7 +38,7 @@ try {
         'Key' => $multipartKey,
         'UploadId' => $multipart['UploadId'],
         'PartNumber' => 1,
-        'Body' => str_repeat('m', 5 * 1024 * 1024),
+        'Body' => str_repeat('m', 5 * 1_024 * 1_024),
     ]);
     $client->completeMultipartUpload([
         'Bucket' => $bucket,

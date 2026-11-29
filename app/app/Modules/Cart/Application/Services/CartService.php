@@ -193,7 +193,7 @@ class CartService
         // The existing category caps remain unchanged. New categories share the
         // order's existing 30-item ceiling instead of receiving invented caps.
         $category = ProductCategory::fromLabel($product->category);
-        if ($category === null) {
+        if (!$category instanceof \App\Modules\Catalog\Domain\Enums\ProductCategory) {
             throw ValidationException::withMessages([
                 'product_id' => [__('api.cart.unsupported_category')],
             ]);

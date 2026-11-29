@@ -22,7 +22,7 @@ class UpdateProductRequest extends FormRequest
     public function rules(): array
     {
         $category = ProductCategory::fromLabel((string) $this->input('category'));
-        if ($category === null && $this->route('id') !== null) {
+        if (!$category instanceof \App\Modules\Catalog\Domain\Enums\ProductCategory && $this->route('id') !== null) {
             $category = ProductCategory::fromLabel((string) Product::query()->whereKey($this->route('id'))->value('category'));
         }
         $isDrink = $category === ProductCategory::DRINK;

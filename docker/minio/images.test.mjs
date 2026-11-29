@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-const projectRoot = dirname(fileURLToPath(import.meta.url)) + '/../..'
+const projectRoot = process.env.MINIO_COMPOSE_ROOT || dirname(fileURLToPath(import.meta.url)) + '/../..'
 
 // Opt-in only: existing local images, no pulls, host ports, production env or data.
 test('community images support read-only server, health endpoints and idempotent bucket-init', {

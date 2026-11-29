@@ -13,7 +13,7 @@ use OpenApi\Attributes as OA;
         new OA\Property(property: 'id', type: 'integer', example: 1),
         new OA\Property(property: 'name', type: 'string', example: 'Pepperoni'),
         new OA\Property(property: 'price', type: 'number', example: 500),
-        new OA\Property(property: 'category', type: 'string', enum: ['pizza', 'drink', 'snack', 'dessert'], example: 'pizza'),
+        new OA\Property(property: 'category', type: 'string', example: 'pizza', enum: ['pizza', 'drink', 'snack', 'dessert']),
         new OA\Property(property: 'description', type: 'string', example: 'Test product', nullable: true),
         new OA\Property(property: 'weight', description: 'Legacy decimal kilogram value, retained for API compatibility; null when only drink volume is known.', type: 'string', example: '0.550', nullable: true),
         new OA\Property(property: 'weight_g', description: 'Food mass in grams, stored without converting legacy weight values.', type: 'integer', example: 550, nullable: true),
