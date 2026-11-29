@@ -32,6 +32,18 @@ x-app-production-environment: &app-production-environment
   AWS_ENDPOINT: http://minio:9000
   AWS_USE_PATH_STYLE_ENDPOINT: "true"
 
+x-yookassa-environment: &yookassa-environment
+  YOOKASSA_ISOLATED_TEST_ENVIRONMENT: "false"
+  YOOKASSA_TEST_DATABASE_MARKER: ""
+  YOOKASSA_MODE: ${YOOKASSA_MODE:-disabled}
+  YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:-}
+  YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:-}
+  YOOKASSA_API_BASE_URL: ${YOOKASSA_API_BASE_URL:-https://api.yookassa.ru}
+  YOOKASSA_TIMEOUT: ${YOOKASSA_TIMEOUT:-35}
+  YOOKASSA_CONNECT_TIMEOUT: ${YOOKASSA_CONNECT_TIMEOUT:-5}
+  YOOKASSA_PUBLIC_BASE_URL: ${YOOKASSA_PUBLIC_BASE_URL:-}
+  YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
+
 services:
   php:
     user: www-data
@@ -40,7 +52,7 @@ services:
       dockerfile: docker/php/Dockerfile
       target: prod
     environment:
-      <<: *app-production-environment
+      <<: [*app-production-environment, *yookassa-environment]
     restart: unless-stopped
     volumes: !reset []
     healthcheck:
@@ -135,7 +147,7 @@ services:
         - CMD
         - php
         - -r
-        - 'exit(str_replace("\0", " ", file_get_contents("/proc/1/cmdline")) === "php /usr/local/bin/scheduler.php " ? 0 : 1);'
+        - 'if (str_replace("\0", " ", file_get_contents("/proc/1/cmdline")) !== "php /usr/local/bin/scheduler.php ") exit(1); foreach (explode(" ", trim(file_get_contents("/proc/1/task/1/children"))) as $pid) { $args = explode("\0", (string) @file_get_contents("/proc/$pid/cmdline")); if (in_array("queue:work", $args, true) && in_array("--queue=payments", $args, true)) exit(0); } exit(1);'
       interval: 5s
       timeout: 3s
       retries: 5
@@ -149,7 +161,7 @@ services:
       - /usr/local/bin/scheduler.php
     stop_grace_period: 70s
     environment:
-      <<: *app-production-environment
+      <<: [*app-production-environment, *yookassa-environment]
     restart: unless-stopped
     volumes: !reset []
     depends_on:

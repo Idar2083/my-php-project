@@ -226,6 +226,22 @@ test('release Compose removes builds/frontend and preserves production runtime c
     assert.equal(release.services[name].environment.APP_URL, env.APP_URL)
     assert.equal(Object.hasOwn(release.services[name].environment, 'CACHE_STORE'), false)
   }
+  const payments = compose(true, {
+    YOOKASSA_ISOLATED_TEST_ENVIRONMENT: 'true', YOOKASSA_TEST_DATABASE_MARKER: 'fixture-marker', YOOKASSA_MODE: 'test', YOOKASSA_SHOP_ID: '12345', YOOKASSA_SECRET_KEY: 'test_compose_fixture',
+    YOOKASSA_API_BASE_URL: 'https://api.yookassa.ru', YOOKASSA_TIMEOUT: '35', YOOKASSA_CONNECT_TIMEOUT: '5',
+    YOOKASSA_PUBLIC_BASE_URL: 'https://pizza.example', YOOKASSA_RETURN_URL: 'https://pizza.example/orders',
+  })
+  assert.equal(payments.status, 0, payments.stderr)
+  const paymentServices = JSON.parse(payments.stdout).services
+  const yooKassaEnv = service => Object.fromEntries(Object.entries(service.environment).filter(([key]) => key.startsWith('YOOKASSA_')))
+  assert.deepEqual(yooKassaEnv(paymentServices['report-scheduler']), yooKassaEnv(paymentServices.php))
+  assert.equal(Object.keys(yooKassaEnv(paymentServices.php)).length, 10)
+  for (const name of ['php', 'report-scheduler']) {
+    assert.equal(paymentServices[name].environment.YOOKASSA_TEST_DATABASE_MARKER, '')
+    assert.equal(paymentServices[name].environment.APP_ENV, 'production')
+    assert.equal(paymentServices[name].environment.YOOKASSA_ISOLATED_TEST_ENVIRONMENT, 'false')
+  }
+  assert.deepEqual(yooKassaEnv(paymentServices['report-worker']), {})
   // Only the Compose bundle is present: no app/, frontend/, Dockerfiles or source mounts.
   const bundle = mkdtempSync(join(tmpdir(), 'pizza-release-bundle-'))
   try {
