@@ -24,7 +24,7 @@ final class OrderDocumentationTest extends TestCase
         $this->assertSame('createOrder', $operation['operationId']);
         $this->assertSame([['bearerAuth' => []]], $operation['security']);
         $this->assertSame('bearer', $document['components']['securitySchemes']['bearerAuth']['scheme']);
-        $this->assertSame(['201', '401', '422'], array_map('strval', array_keys($operation['responses'])));
+        $this->assertSame(['200', '201', '401', '409', '422', '503'], array_map('strval', array_keys($operation['responses'])));
         $this->assertTrue($operation['requestBody']['required']);
         $this->assertSame('#/components/schemas/CreateOrderRequest', $operation['requestBody']['content']['application/json']['schema']['$ref']);
         $schemas = $document['components']['schemas'];
@@ -51,7 +51,11 @@ final class OrderDocumentationTest extends TestCase
         $this->assertSame('#/components/schemas/Product', $schemas['OrderItem']['properties']['product']['$ref']);
         $this->assertSame('string', $schemas['OrderItem']['properties']['price']['type']);
         $this->assertSame('string', $schemas['CreatedOrder']['properties']['total_price']['type']);
-        $this->assertSame(['created'], $schemas['CreatedOrder']['properties']['status']['enum']);
+        $this->assertSame(['created', 'paid', 'in_process', 'completed', 'cancelled', 'delivering'], $schemas['CreatedOrder']['properties']['status']['enum']);
+        $this->assertSame('Idempotency-Key', $operation['parameters'][0]['name']);
+        $this->assertSame('#/components/schemas/OnlinePaymentAttempt', $schemas['CreateOrderResponse']['properties']['payment']['$ref']);
+        $this->assertSame('resumeOrderPayment', $document['paths']['/api/orders/{orderId}/payments/{paymentId}']['post']['operationId']);
+        $this->assertSame('retryCanceledOrderPayment', $document['paths']['/api/orders/{orderId}/payments/{paymentId}/retry']['post']['operationId']);
     }
 
     public function test_success_example_matches_http_response_and_clears_cart(): void

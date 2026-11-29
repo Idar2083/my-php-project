@@ -75,9 +75,10 @@ class CartService
                 $item->id,
             );
 
-            $item->update([
-                'quantity' => $quantity,
-            ]);
+            $item->update(['quantity' => $quantity]);
+            if ($item->wasChanged('quantity')) {
+                $cart->releaseCheckout();
+            }
 
             return $cart->load('items.product');
         }, self::TRANSACTION_ATTEMPTS);
@@ -98,6 +99,7 @@ class CartService
                 ->firstOrFail();
 
             $item->delete();
+            $cart->releaseCheckout();
 
             return $cart->load('items.product');
         }, self::TRANSACTION_ATTEMPTS);
@@ -114,6 +116,7 @@ class CartService
             CartItem::query()
                 ->where('cart_id', $cart->id)
                 ->delete();
+            $cart->releaseCheckout();
 
             return $cart->load('items.product');
         }, self::TRANSACTION_ATTEMPTS);
@@ -147,10 +150,10 @@ class CartService
                 'product_id' => $product->id,
                 'quantity' => $newQuantity,
             ]);
-        } else {
-            $item->update([
-                'quantity' => $newQuantity,
-            ]);
+            $cart->releaseCheckout();
+        } elseif ($currentQuantity !== $newQuantity) {
+            $item->update(['quantity' => $newQuantity]);
+            $cart->releaseCheckout();
         }
     }
 

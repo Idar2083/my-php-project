@@ -11,7 +11,7 @@ final class ValidateRouteIdentifiers
 {
     public function handle(Request $request, \Closure $next): Response
     {
-        foreach (['id', 'itemId', 'orderId', 'report', 'userId'] as $parameter) {
+        foreach (['id', 'itemId', 'orderId', 'paymentId', 'report', 'userId'] as $parameter) {
             $value = $request->route($parameter);
             if ($value !== null && filter_var($value, FILTER_VALIDATE_INT, [
                 'options' => ['min_range' => 1, 'max_range' => PHP_INT_MAX],
