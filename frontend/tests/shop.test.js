@@ -49,6 +49,74 @@ async function login(role = 'user') {
   return fetch
 }
 
+describe('storefront navigation', () => {
+  it('labels the page filter and keeps the home selection independent of catalog pagination', async () => {
+    const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад' }
+    const fetch = vi.fn(async url => {
+      if (url.endsWith('/me')) return reply({}, 401)
+      if (url.endsWith('page=1')) return reply(productPage([product], { per_page: 1, last_page: 2, total: 2 }))
+      if (url.endsWith('page=2')) return reply(productPage([drink], { current_page: 2, per_page: 1, last_page: 2, total: 2 }))
+      throw new Error(`Unexpected request ${url}`)
+    })
+    vi.stubGlobal('fetch', fetch)
+    wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.get('#home-category-scope').text()).toContain('на текущей странице каталога')
+    expect(wrapper.get('#store-menu article h2').text()).toBe(product.name)
+    await wrapper.get('.home-categories button:last-of-type').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('#category-scope').text()).toBe('Фильтр по текущей странице каталога')
+    expect(wrapper.get('.menu-results .state').text()).toContain('Проверьте другие страницы каталога')
+    await click('Далее')
+    expect(wrapper.get('.count').text()).toContain('В категории на странице 2: 1')
+    expect(wrapper.get('#store-menu article h2').text()).toBe(drink.name)
+
+    await click('Главная')
+    expect(wrapper.get('#store-menu article h2').text()).toBe(product.name)
+    await click('Каталог')
+    expect(wrapper.get('#store-menu article h2').text()).toBe(drink.name)
+    expect(fetch.mock.calls.filter(([url]) => url.includes('/products')).map(([url]) => url))
+      .toEqual(['/api/products?page=1', '/api/products?page=2'])
+  })
+
+  it('uses the same visible category illustration label in the catalog and cart', async () => {
+    vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage())))
+    wrapper = mount(App)
+    await flushPromises()
+    await click('Каталог')
+    expect(wrapper.get('.product-photo figcaption').text()).toBe('Иллюстрация категории')
+    await click('В корзину')
+    await vi.waitFor(() => expect(wrapper.get('.cart-link').text()).toBe('Корзина (1)'))
+    await click('Корзина')
+    expect(wrapper.get('.cart-line .product-photo figcaption').text()).toBe('Иллюстрация категории')
+  })
+
+  it('resets catalog scroll from the home page and restores it from the cart', async () => {
+    vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage())))
+    const original = Object.getOwnPropertyDescriptor(document, 'scrollingElement')
+    const scrolling = { scrollTop: 0 }
+    Object.defineProperty(document, 'scrollingElement', { configurable: true, value: scrolling })
+    try {
+      wrapper = mount(App, { attachTo: document.body })
+      await flushPromises()
+      await click('Каталог')
+      vi.stubGlobal('scrollY', 640)
+      await click('Корзина')
+      await click('Перейти в каталог')
+      expect(scrolling.scrollTop).toBe(640)
+
+      await click('Главная')
+      await click('Смотреть каталог ↗')
+      expect(scrolling.scrollTop).toBe(0)
+      expect(document.activeElement).toBe(wrapper.get('#store-menu h1').element)
+    } finally {
+      if (original) Object.defineProperty(document, 'scrollingElement', original)
+      else Reflect.deleteProperty(document, 'scrollingElement')
+    }
+  })
+})
+
 describe('buyer and administrator UI', () => {
   it('signs in with a cookie session, guards admin UI, loads the server cart, and logs out', async () => {
     const fetch = await login()
@@ -199,7 +267,7 @@ describe('buyer and administrator UI', () => {
       .toHaveLength(phase === 'before POST' ? 0 : 1)
   })
 
-  it('adds to the authenticated cart, submits only address fields once and shows the confirmed order', async () => {
+  it('adds to the authenticated cart, submits the address and chosen payment method once and shows the confirmed order', async () => {
     const fetch = await login()
     const base = fetch.getMockImplementation()
     let finish
@@ -218,7 +286,9 @@ describe('buyer and administrator UI', () => {
     await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
     const sent = fetch.mock.calls.filter(([url, options]) => url.endsWith('/orders') && options.method === 'POST')
     expect(sent).toHaveLength(1)
-    expect(Object.keys(JSON.parse(sent[0][1].body)).sort()).toEqual(['city', 'delivery_method', 'house', 'postal_code', 'region', 'street'])
+    expect(Object.keys(JSON.parse(sent[0][1].body)).sort()).toEqual(['city', 'delivery_method', 'house', 'payment_method', 'postal_code', 'region', 'street'])
+    expect(JSON.parse(sent[0][1].body).payment_method).toBe('manual')
+    expect(sent[0][1].headers['Idempotency-Key']).toMatch(/^[0-9a-f-]{36}$/)
     expect(wrapper.get('fieldset').attributes('disabled')).toBeDefined()
     finish(reply({ data: order })); await flushPromises()
     expect(wrapper.text()).toContain('Заказ №9 оформлен')

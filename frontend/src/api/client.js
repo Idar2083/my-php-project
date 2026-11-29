@@ -25,13 +25,15 @@ export function createApi(onUnauthorized = () => {}, { browserSession = false } 
   const api = {
     reset() { token = null; generation++ },
     setToken(value) { token = value; generation++ },
-    async request(path, { method = 'GET', body, authenticated = true, importOwner } = {}) {
+    async request(path, { method = 'GET', body, authenticated = true, importOwner, checkoutKey, checkoutCart } = {}) {
       const session = generation
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 15000)
       const headers = { Accept: 'application/json', 'Accept-Language': 'ru' }
       if (browserSession) headers['X-Pizza-Client'] = 'spa'
       if (importOwner !== undefined) headers['X-Pizza-Import-Account'] = String(importOwner)
+      if (checkoutKey) headers['Idempotency-Key'] = checkoutKey
+      if (checkoutCart) headers['X-Pizza-Checkout-Cart'] = checkoutCart
       if (body !== undefined) headers['Content-Type'] = 'application/json'
       if (authenticated && token) headers.Authorization = `Bearer ${token}`
       try {

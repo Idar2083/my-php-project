@@ -23,13 +23,15 @@ watch(() => props.user?.id, () => close())
 <template>
   <header class="shop-header">
     <div class="shop-bar">
-      <a href="#catalog" class="brand" @click.prevent="!busy && navigate('catalog')">Pizza &amp; drinks</a>
+      <a href="#home" class="brand" @click.prevent="!busy && navigate('home')"><span class="brand-mark" aria-hidden="true"></span>Pizza &amp; Drinks</a>
       <nav class="shop-nav" aria-label="Разделы магазина">
+        <button class="header-action" :aria-current="view === 'home' ? 'page' : undefined"
+          :disabled="busy" @click="navigate('home')">Главная</button>
         <button class="header-action" :aria-current="view === 'catalog' ? 'page' : undefined"
           :disabled="busy" @click="navigate('catalog')">Каталог</button>
-        <button class="header-action cart-link" :aria-current="view === 'cart' ? 'page' : undefined"
-          :disabled="busy" @click="navigate('cart')">Корзина{{ count == null ? '' : ` (${count})` }}</button>
       </nav>
+      <button class="header-action cart-link" :aria-current="view === 'cart' ? 'page' : undefined"
+          :disabled="busy" @click="navigate('cart')"><span class="cart-icon" aria-hidden="true"></span>Корзина{{ count == null ? '' : ` (${count})` }}</button>
       <div v-if="user" class="shop-account" @keydown.esc.stop="close(true)" @focusout="event => { if (!event.currentTarget.contains(event.relatedTarget)) close() }">
         <button ref="trigger" class="header-action account-name" type="button" :aria-expanded="open"
           aria-controls="shop-account-actions" :title="user.name" :disabled="busy" @click="open = !open">{{ user.name }}</button>
@@ -42,7 +44,7 @@ watch(() => props.user?.id, () => close())
       </div>
       <div v-else-if="!restoring" class="guest-actions">
         <button class="header-action" :disabled="busy" @click="navigate('login')">Войти</button>
-        <button class="header-action" :disabled="busy" @click="navigate('register')">Регистрация</button>
+        <button class="register-button" :disabled="busy" @click="navigate('register')">Регистрация</button>
       </div>
     </div>
   </header>

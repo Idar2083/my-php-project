@@ -13,6 +13,8 @@ const products = [
 ]
 const account = { id: 7, name: 'Покупатель ' + 'д'.repeat(90), role: 'admin' }
 const cart = { id: 1, user_id: account.id, items: products.map(product => ({ id: product.id, product, quantity: 1 })) }
+const order = { id: 12, status: 'created', total_price: '799.00', items: [{ id: 1, product_name: products[0].name, price: '799.00', quantity: 1 }] }
+const payment = { id: 4, order_id: order.id, status: 'pending', manual_review_required: true }
 const errors = []
 const origin = 'http://pizza.test'
 const url = path => new URL('../dist/' + path, import.meta.url)
@@ -29,11 +31,13 @@ async function context(options, signedIn = false) {
     if (path === '/api/products') return route.fulfill({ json: {
       data: products, meta: { current_page: 1, last_page: 1, total: 2, per_page: 30 },
     } })
-    if (path === '/api/orders' || path === '/api/admin/orders') return route.fulfill({ json: { data: [] } })
+    if (path === '/api/orders/checkout-options') return route.fulfill({ json: { online_payment_available: true } })
+    if (path === '/api/orders' || path === '/api/admin/orders') return route.fulfill({ json: { data: [order] } })
+    if (path === '/api/orders/12') return route.fulfill({ json: { data: order, payment } })
     if (path === '/' || path.startsWith('/assets/')) {
       const file = path === '/' ? 'index.html' : 'assets/' + basename(path)
       return route.fulfill({ body: await readFile(url(file)),
-        contentType: path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript' })
+        contentType: path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : path.endsWith('.webp') ? 'image/webp' : 'text/javascript' })
     }
     return route.fulfill({ status: 404 })
   })
@@ -80,19 +84,35 @@ try {
   await tabs.close()
   console.log(`Two ${engine} tabs: concurrent adds, increments, removal race and reload passed.`)
 
-  for (const width of [360, 390, 768, 1024, 1440]) {
-    const guest = await context({ viewport: { width, height: 800 } })
+  for (const [width, height] of [[360, 800], [390, 844], [768, 1024], [1024, 800], [1440, 900], [1920, 1080]]) {
+    const viewport = { width, height }
+    const guest = await context({ viewport })
     const page = await guest.newPage()
     await page.goto(origin)
     await productButton(page, 0).waitFor()
+    await overflow(page, `home ${width}`)
+    assert.ok(await page.locator('.hero-image').evaluate(image => image.complete && image.naturalWidth > 0))
+    const actions = await page.locator('.shop-header').evaluate(header => {
+      const nav = header.querySelector('.shop-nav').getBoundingClientRect()
+      const account = header.querySelector('.guest-actions').getBoundingClientRect()
+      const login = header.querySelector('.guest-actions button').getBoundingClientRect()
+      const register = header.querySelector('.register-button').getBoundingClientRect()
+      return nav.right <= account.left + 1 && login.right <= register.left
+    })
+    assert.equal(actions, true, 'Login and registration must be to the right of the navigation')
+    await button(page, 'Каталог').click()
     await overflow(page, `catalog ${width}`)
+    await button(page, 'Напитки').click()
+    await page.getByText('На этой странице нет товаров этой категории.').waitFor()
+    await button(page, 'Всё меню').click()
+    await productButton(page, 0).waitFor()
     await button(page, 'Войти').click()
     await overflow(page, `login ${width}`)
     await button(page, 'Зарегистрироваться').click()
     await overflow(page, `register ${width}`)
     await guest.close()
 
-    const member = await context({ viewport: { width, height: 800 } }, true)
+    const member = await context({ viewport }, true)
     const logged = await member.newPage()
     await logged.goto(origin)
     await cartCount(logged, 2)
@@ -110,14 +130,22 @@ try {
     await trigger.press('Space')
     await button(logged, 'Заказы магазина').click()
     await overflow(logged, `orders ${width}`)
+    await trigger.click()
+    await button(logged, 'Личный кабинет').click()
+    await overflow(logged, `profile ${width}`)
+    await button(logged, 'Мои заказы').click()
+    await button(logged, 'Подробнее о заказе №12').click()
+    await button(logged, 'Статус оплаты').click()
+    await logged.getByText('Платёж ожидает сверки.').waitFor()
+    await overflow(logged, `payment ${width}`)
     if (width === 768) {
       await logged.evaluate(() => { document.documentElement.style.fontSize = '200%' })
-      await overflow(logged, 'orders 200% text')
+      await overflow(logged, 'payment 200% text')
       await logged.evaluate(() => {
         document.documentElement.style.fontSize = ''
         document.documentElement.style.zoom = '2'
       })
-      await overflow(logged, 'orders 200% zoom')
+      await overflow(logged, 'payment 200% zoom')
     }
     await member.close()
     console.log(`${engine} layout and account keyboard controls: ${width}px passed.`)
