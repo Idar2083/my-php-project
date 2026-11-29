@@ -186,6 +186,28 @@ bundle/.env и загружает runtime.env через `--env-file`; пере�
 container environment, поэтому отдельный `app/.env` в production не нужен.
 Не хранить production-секреты в отслеживаемом корневом `.env`.
 
+Для существующего `runtime.env`, созданного до выделения MinIO application identity,
+после установки отдельно проверенного `create-runtime.mjs` дополнить файл без вывода
+значений:
+
+```sh
+node /srv/pizza/deploy-tools/create-runtime.mjs ensure-minio-app-credentials /srv/pizza/shared
+stat -c '%a %U:%G %n' /srv/pizza/shared/runtime.env
+```
+
+Команда атомарно добавляет только случайные `MINIO_APP_USER` и
+`MINIO_APP_PASSWORD`, если обе переменные отсутствуют. Она не запускает Docker и не
+обращается к MinIO. При наличии только одной переменной или небезопасных правах
+команда отказывает без изменения файла. Не редактировать и не печатать runtime.env.
+Если credentials уже записаны, но не соответствуют пользователю MinIO, provisioning
+завершается отказом до запуска PHP; автоматической смены пароля нет. Ротацию нужно
+проводить отдельной согласованной операцией, синхронно обновив закрытый runtime.env
+и MinIO identity, не раскрывая значения в журнале.
+Само создание MinIO identity и применение policy выполняет release coordinator:
+после запуска MinIO, до PHP, он запускает `minio-init` одноразовым Compose run.
+Повтор release безопасно применяет ту же policy; существующего пользователя и его
+пароля init не изменяет, отсутствующего создаёт из закрытого runtime.env.
+
 Для первого закрытого запуска установить отдельно просмотренный
 `docker/release/create-runtime.mjs` в `/srv/pizza/deploy-tools/` и выполнить
 от deploy-пользователя после подготовки каталога shared (0700):
@@ -233,7 +255,9 @@ symlink или небезопасные права отклоняет. Суще�
 | `REDIS_PASSWORD` | Один пароль для Redis, Laravel и migration isolation lock; host/port фиксированы Compose как `redis:6379` |
 | `PRODUCTS_CACHE_TTL` | `3600`; основной cache остаётся database, только migration использует Redis |
 | `RABBITMQ_USER`, `RABBITMQ_PASSWORD` | Compose передаёт те же credentials RabbitMQ и Laravel; host `rabbitmq`, port `5672`, vhost `/`, topology использует application defaults |
-| `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `MINIO_BUCKET` | Compose автоматически задаёт Laravel `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_BUCKET` из этих значений; отдельно AWS credentials не задавать |
+| `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | Только MinIO server и одноразовый `minio-init`; не передаются PHP-FPM, Scheduler или workers |
+| `MINIO_APP_USER`, `MINIO_APP_PASSWORD` | Случайные credentials app identity; Compose задаёт их как `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` только PHP-FPM и report-worker |
+| `MINIO_BUCKET` | Bucket для отчётов и изображений; создаётся инфраструктурным `minio-init` |
 | `MINIO_IMAGE`, `MINIO_MC_IMAGE` | Для production — согласованные ссылки по digest. При отсутствии переменных Compose использует локальные теги community-образов. |
 | `POSTGRES_PORT`, `REDIS_PORT`, `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT`, `MINIO_PORT`, `MINIO_CONSOLE_PORT` | Только interpolation базового dev Compose; production удаляет все эти port mappings |
 
@@ -243,6 +267,17 @@ Compose фиксирует `APP_ENV=production`, `APP_DEBUG=false`, `LOG_CHANNEL
 внешняя почта сейчас не настроена. PHP/nginx images приходят исключительно из
 manifest. Production override отклоняет пустые обязательные параметры.
 Bootstrap дополнительно сверяет DB_* с POSTGRES_* до создания ресурсов.
+
+`minio-init` на каждом обычном `continue` вызывается coordinator до старта PHP.
+Он динамически строит policy для заданного `MINIO_BUCKET`: ListBucket только с
+`reports/` и `product-images/`; Get/Put/AbortMultipartUpload только внутри этих
+префиксов; DeleteObject только для `product-images/*`. Он создаёт bucket, обновляет
+одноимённую policy и прикрепляет её app identity. Root credentials доступны только
+MinIO и этому одноразовому инфраструктурному контейнеру; PHP-FPM и report-worker
+получают app credentials, Scheduler и outbox-worker S3 credentials не получают.
+Операция сохраняет intent/completion receipt без значений credentials и завершается
+до запуска приложения. Повтор после прерывания повторно применяет policy и создание
+пользователя, если его нет; объекты не изменяются.
 
 Для проверки реального runtime использовать coordinator check (после появления
 state) либо `docker compose ... config --quiet`; никогда не печатать `config`,
@@ -993,6 +1028,37 @@ MinIO проверяется тем же локальным image ID
 с запуском отдельного сервера и чтением сохранённых версий по S3 API. Это не проверка
 переноса в другую MinIO-версию/topology. Поздний отказ запуска/rollback может оставить
 часть готовых сервисов работающей; операция не транзакционна.
+
+## Продолжение после повреждённого healthcheck Scheduler
+
+Только для failed launch в фазе `starting` после завершённой миграции,
+до начала запуска ingress. Сначала подтвердите identity исходной операции,
+неуспешный healthcheck и отсутствие параллельных операций, включая прямые
+Docker-команды. Используйте отдельно установленный и проверенный комплект
+release tooling с командой ниже и **исходные** bundle, manifest, runtime и
+backup settings незавершённого релиза. Подстановка нового manifest блокируется.
+
+```sh
+sh "$REVIEWED_TOOLS/release.sh" repair-scheduler-healthcheck "$STATE_DIRECTORY" \
+  "$RELEASE_MANIFEST" "$COMPOSE_BUNDLE" "$RUNTIME_ENV" "$BACKUP_CONFIG" "$BACKUP_ROOT"
+sh "$REVIEWED_TOOLS/release.sh" status "$STATE_DIRECTORY"
+```
+
+Команда проверяет сохранённый план и migration receipt. Она принимает только
+точный повреждённый PHP healthcheck Scheduler с пропавшими переменными.
+Затем она записывает отдельный intent, заменяет только контейнер Scheduler
+тем же образом и настройками с исправленным healthcheck и продолжает
+штатные проверки и запуск. Исходные plan, compose и receipts сохраняются.
+Миграция повторно не запускается, snapshot не восстанавливается, брокер и
+очереди не меняются. Файлы compose, включая отдельную модель исправления,
+содержат runtime-конфигурацию и предназначены для закрытого журнала.
+
+После прерывания повторяйте только эту команду с теми же аргументами, если
+подтверждено прежнее состояние операции или её завершение. При отказе
+из-за изменённого плана, контейнера или runtime сохраните evidence и
+остановитесь. Новый релиз допускается после `release_succeeded`, `idle` и
+проверки ожидаемого current. Результат завершённой команды относится к
+исходному релизу, а следующий выпуск использует исправленный Compose.
 
 ## Snapshot recovery после возможного изменения схемы
 

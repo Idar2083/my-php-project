@@ -32,7 +32,9 @@
 Перед первым запуском заполните корневой `.env.local`:
 
 - `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`,
-  `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` — локальные учётные данные сервисов.
+  `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` — локальные административные учётные
+  данные сервисов. Для приложения задайте отдельные случайные
+  `MINIO_APP_USER` и `MINIO_APP_PASSWORD`; не используйте root credentials.
 - `JWT_SECRET` — случайный секрет JWT. Не используйте тестовые ключи.
 - Остальные параметры берутся из корневого `.env`: `POSTGRES_DB`, `POSTGRES_USER`,
   `MINIO_BUCKET`, `PRODUCTS_CACHE_TTL` и опубликованные порты. Меняйте их локально
@@ -42,9 +44,9 @@
 Development PHP читает `app/.env` через bind mount. Его `APP_KEY` нужно сгенерировать
 после установки Composer-зависимостей. JWT и подключения к PostgreSQL, Redis и
 RabbitMQ передаются из Compose; дублировать их в `app/.env` не требуется.
-Для S3/отчётов задайте в `app/.env` `AWS_ACCESS_KEY_ID` и `AWS_SECRET_ACCESS_KEY`
-равными локальным MinIO credentials, а `AWS_BUCKET` — `MINIO_BUCKET`;
-`AWS_ENDPOINT=http://minio:9000` и path-style уже заданы в шаблоне.
+При запуске Compose одноразовый `minio-init` создаёт bucket и ограниченную app
+identity. PHP получает эти отдельные credentials и использует настроенный Compose
+S3 disk; вручную задавать AWS credentials в `app/.env` не нужно.
 Не добавляйте эти локальные файлы и секреты в Git.
 
 MinIO и mc используются из собственных community-сборок. Перед запуском нужны
