@@ -14,13 +14,13 @@ import { container } from './release-test-support.mjs'
 const coordinator = new URL('./coordinator.mjs', import.meta.url).href
 const continuation = new URL('./release-run.mjs', import.meta.url).href
 const support = new URL('./release-test-support.mjs', import.meta.url).href
-const manifest = create({ CI_COMMIT_SHA: 'a'.repeat(40), CI_PIPELINE_ID: '123', PHP_IMAGE: 'registry.example.test/pizza/php@sha256:' + 'b'.repeat(64), NGINX_IMAGE: 'registry.example.test/pizza/nginx@sha256:' + 'c'.repeat(64) })
+const manifest = create({ CI_COMMIT_SHA: 'c6f00d3ddd5c07e6a1cfbddae0e13eaf7c1d347c', CI_PIPELINE_ID: '3128498011', PHP_IMAGE: 'registry.example.test/pizza/php@sha256:' + 'b'.repeat(64), NGINX_IMAGE: 'registry.example.test/pizza/nginx@sha256:' + 'c'.repeat(64) })
 const baseline = { ...initialState('pizza-backup-test'), revision: 10, current: { ...manifest, pipeline_id: '122' } }
 function read(directory) { return JSON.parse(fs.readFileSync(join(directory, 'fixture.json'), 'utf8')) }
 function change(directory, patch) { fs.writeFileSync(join(directory, 'fixture.json'), JSON.stringify({ ...read(directory), ...patch })) }
 function state(directory) { return JSON.parse(fs.readFileSync(join(directory, 'state.json'), 'utf8')) }
-function execute(directory, operation = 'continueRelease', code = '') {
-  return spawnSync('sh', ['-ec', 'exec 9<"$TEST_DIRECTORY";flock -n -x 9;exec node --input-type=module -e "$TEST_CODE"'], {
+function execute(directory, operation = 'continueRelease', code = '', repair = false) {
+  const result = spawnSync('sh', ['-ec', 'exec 9<"$TEST_DIRECTORY";flock -n -x 9;exec node --input-type=module -e "$TEST_CODE"'], {
     encoding: 'utf8', timeout: 20000, env: { PATH: process.env.PATH, TEST_DIRECTORY: directory, TEST_CODE: `
       import fs from 'node:fs';
       import {fixtureFailure} from ${JSON.stringify(new URL('./release-test-diagnostics.mjs', import.meta.url).href)};
@@ -31,12 +31,14 @@ function execute(directory, operation = 'continueRelease', code = '') {
       const driver=new FakeReleaseDriver(directory+'/fixture.json');
       const manifest=${JSON.stringify(manifest)};
       ${code}
-      try { await ${operation}(directory,manifest,'unused-bundle','unused-runtime',directory+'/backup',driver) }
+      try { await ${operation}(directory,manifest,'unused-bundle','unused-runtime',directory+'/backup',driver,${repair}) }
       catch(error) {process.stderr.write(fixtureFailure(error, '${operation}'));process.exitCode=1}
     ` },
   })
+  if (result.error) throw result.error
+  return result
 }
-async function fixture(run, password = 'public-fixture') {
+async function fixture(run, password = 'public-fixture', setup) {
   const directory = fs.mkdtempSync(join(tmpdir(), 'pizza-release-run-'))
   try {
     fs.mkdirSync(join(directory, 'backup'), { mode: 0o700 })
@@ -48,6 +50,7 @@ async function fixture(run, password = 'public-fixture') {
     fs.writeFileSync(join(directory, 'fixture.json'), JSON.stringify({ calls: [], stops: [], counter: 100, compose,
       containers: Object.fromEntries(names.map((name, index) => [name, container(name, compose.services[name], index + 1)])),
       writers: writerOrder.map((service, index) => ({ id: (index + 1).toString(16).padStart(64, '0'), service, image: 'sha256:' + 'e'.repeat(64), started_at: 'initial', running: true, exit_code: 0, oom: false })) }))
+    if (setup) change(directory, setup(directory))
     const result = execute(directory, 'backupRelease')
     assert.equal(result.status, 0, result.stderr)
     change(directory, { calls: [] })
@@ -65,6 +68,8 @@ test('confirmed backup -> migration -> gated services -> health -> atomic curren
   assert.deepEqual(stored.previous, baseline.current)
   const calls = data.calls
   assert.ok(calls.indexOf('after-migration') < calls.indexOf('start:minio'))
+  assert.ok(calls.indexOf('minio-app-identity') < calls.indexOf('start:php'))
+  assert.ok(calls.indexOf('minio-app-identity') < calls.indexOf('start:report-worker'))
   assert.ok(calls.indexOf('schema-status') < calls.indexOf('dependencies'))
   assert.ok(calls.indexOf('dependencies') < calls.indexOf('start:report-worker'))
   assert.ok(calls.indexOf('after-start:report-scheduler') < calls.indexOf('start:nginx'))
@@ -72,11 +77,115 @@ test('confirmed backup -> migration -> gated services -> health -> atomic curren
   assert.equal(JSON.parse(fs.readFileSync(join(folder(directory), 'release-succeeded.json'))).event, 'release_succeeded')
   assert.equal(fs.statSync(join(folder(directory), 'compose.json')).mode & 0o777, 0o600)
   assert.equal(fs.readFileSync(join(folder(directory), 'plan.json'), 'utf8').includes('public-fixture'), false)
+  const identityReceipt = JSON.parse(fs.readFileSync(join(folder(directory), 'minio-identity-completed.json'), 'utf8'))
+  assert.equal(identityReceipt.operation_id, JSON.parse(fs.readFileSync(join(folder(directory), 'plan.json'), 'utf8')).operation_id)
+  assert.equal(JSON.stringify(identityReceipt).includes('MINIO_APP_PASSWORD'), false)
   const bytes = fs.readFileSync(join(directory, 'state.json'), 'utf8')
   change(directory, { calls: [] })
   assert.equal(execute(directory).status, 0)
   assert.equal(fs.readFileSync(join(directory, 'state.json'), 'utf8'), bytes)
   assert.equal(read(directory).calls.some(call => call.startsWith('start:') || call.startsWith('create:') || call === 'migration'), false)
+}))
+
+function brokenSchedulerFixture(directory) {
+  const value = read(directory)
+  const compose = fs.readFileSync(new URL('../../docker-compose.prod.yml', import.meta.url), 'utf8')
+  const literal = compose.split(/\r?\n/).find(line => line.includes('/proc/1/task/1/children'))
+  assert.ok(literal)
+  value.compose.services['report-scheduler'].healthcheck.test = ['CMD', 'php', '-r',
+    literal.trim().slice(3, -1).replaceAll('$$', '$').replace(/\$(?:pid|args)\b/g, '')]
+  // Model the defect in the already-rendered candidate config, not a config change after launch.
+  value.unhealthy = 'report-scheduler'
+  value.queued = true
+  return value
+}
+
+test('MinIO identity setup failure leaves the release pending and does not start PHP', () => fixture(directory => {
+  change(directory, { minio_identity_exit: 1 })
+  assert.equal(execute(directory).status, 1)
+  assert.notEqual(state(directory).operation, null)
+  assert.equal(read(directory).calls.includes('start:php'), false)
+  assert.equal(fs.existsSync(join(folder(directory), 'minio-identity-completed.json')), false)
+}))
+
+test('SIGKILL after MinIO identity setup safely replays setup before application startup', () => fixture(directory => {
+  change(directory, { kill: 'after-minio-app-identity' })
+  assert.equal(execute(directory).signal, 'SIGKILL')
+  assert.equal(fs.existsSync(join(folder(directory), 'minio-identity-completed.json')), false)
+  change(directory, { kill: null })
+  assert.equal(execute(directory).status, 0)
+  const calls = read(directory).calls
+  assert.equal(calls.filter(call => call === 'minio-app-identity').length, 2)
+  assert.ok(calls.indexOf('minio-app-identity') < calls.indexOf('start:php'))
+}))
+
+function schedulerRepairFixture(run) {
+  return fixture(directory => run(directory), 'public-fixture', brokenSchedulerFixture)
+}
+
+for (const interruption of [null, 'after-stop:report-scheduler', 'after-remove:report-scheduler', 'after-create:report-scheduler',
+  'after-start:report-scheduler', 'after-start:nginx']) {
+  test(`scheduler healthcheck repair preserves migration, original journal and queue (${interruption ?? 'uninterrupted'})`,
+    () => schedulerRepairFixture(directory => {
+      assert.equal(execute(directory).status, 1)
+      assert.equal(state(directory).operation.phase, 'starting')
+      const launch = folder(directory)
+      const original = Object.fromEntries(['compose.json', 'plan.json', 'migration-completed.json',
+        'created-report-scheduler.json', 'started-report-scheduler.json'].map(name => [name, fs.readFileSync(join(launch, name), 'utf8')]))
+      const old = read(directory).containers['report-scheduler'].Id
+      assert.equal(execute(directory).status, 1)
+      if (interruption) {
+        change(directory, { kill: interruption })
+        assert.equal(execute(directory, 'continueRelease', '', true).signal, 'SIGKILL')
+        change(directory, { kill: null })
+      }
+      const result = execute(directory, 'continueRelease', '', true)
+      assert.equal(result.status, 0, result.stderr)
+      const stored = read(directory)
+      assert.equal(state(directory).operation, null)
+      assert.deepEqual(state(directory).current, manifest)
+      assert.equal(stored.queued, true)
+      assert.notEqual(stored.containers['report-scheduler'].Id, old)
+      assert.equal(stored.calls.filter(call => call === 'migration').length, 1)
+      assert.equal(stored.calls.filter(call => call === 'remove:report-scheduler').length, 1)
+      assert.equal(stored.calls.includes('queues'), false)
+      for (const [name, bytes] of Object.entries(original)) assert.equal(fs.readFileSync(join(launch, name), 'utf8'), bytes)
+      assert.ok(fs.existsSync(join(launch, 'release-succeeded.json')))
+      assert.equal(execute(directory, 'continueRelease', '', true).status, 0)
+    }))
+}
+
+test('scheduler healthcheck repair rejects unrelated unhealthy probe', () => fixture(directory => {
+  change(directory, { unhealthy: 'report-scheduler' })
+  assert.equal(execute(directory).status, 1)
+  const launch = folder(directory)
+  const before = Object.fromEntries(fs.readdirSync(launch).filter(name => name.endsWith('.json'))
+    .map(name => [name, fs.readFileSync(join(launch, name), 'utf8')]))
+  const scheduler = read(directory).containers['report-scheduler']
+  const result = execute(directory, 'continueRelease', '', true)
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /SCHEDULER_REPAIR_NOT_APPLICABLE/)
+  const after = read(directory)
+  assert.equal(after.containers['report-scheduler'].Id, scheduler.Id)
+  assert.equal(after.containers['report-scheduler'].State.Running, scheduler.State.Running)
+  assert.equal(after.calls.some(call => ['stop:report-scheduler', 'remove:report-scheduler'].includes(call)), false)
+  assert.equal(fs.existsSync(join(launch, 'scheduler-healthcheck-repair.json')), false)
+  assert.deepEqual(Object.fromEntries(fs.readdirSync(launch).filter(name => name.endsWith('.json'))
+    .map(name => [name, fs.readFileSync(join(launch, name), 'utf8')])), before)
+}))
+
+test('scheduler healthcheck repair rejects a substituted manifest before Docker inspection', () => schedulerRepairFixture(directory => {
+  assert.equal(execute(directory).status, 1)
+  const launch = folder(directory)
+  const before = Object.fromEntries(fs.readdirSync(launch).filter(name => name.endsWith('.json'))
+    .map(name => [name, fs.readFileSync(join(launch, name), 'utf8')]))
+  const callsBefore = read(directory).calls.length
+  const result = execute(directory, 'continueRelease', "manifest.pipeline_id='3128498012';", true)
+  assert.equal(result.status, 1)
+  assert.equal(read(directory).calls.length, callsBefore)
+  assert.equal(fs.existsSync(join(launch, 'scheduler-healthcheck-repair.json')), false)
+  assert.deepEqual(Object.fromEntries(fs.readdirSync(launch).filter(name => name.endsWith('.json'))
+    .map(name => [name, fs.readFileSync(join(launch, name), 'utf8')])), before)
 }))
 
 for (const failure of ['restore', 'create:release-migration', 'start:release-migration', 'migration', 'start:minio', 'create:php', 'start:php', 'schema-status', 'dependencies',

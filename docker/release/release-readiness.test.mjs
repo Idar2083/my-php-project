@@ -22,7 +22,7 @@ class DB {static function connection(){return new class { function select($query
 class Redis {static function connection(){return new class { function ping(){\\probe('redis');return true;} };} }
 class Storage {static function disk($name){return new \\Illuminate\\Filesystem\\AwsS3V3Adapter();} }
 }
-namespace Illuminate\\Filesystem { class AwsS3V3Adapter {function getClient(){return new class {function listObjectsV2($args){\\probe('s3');return ['secret-canary'];} };} } }
+namespace Illuminate\\Filesystem { class AwsS3V3Adapter {function getClient(){return new class {function listObjectsV2($args){if(($args['Prefix']??null)!=='reports/'||($args['MaxKeys']??null)!==1)throw new \\RuntimeException('unexpected listing');\\probe('s3');return ['secret-canary'];} };} } }
 namespace App\\Modules\\Report\\Infrastructure\\Messaging { class RabbitMqConnection {function connect(){\\probe('rabbit');return new class {function close(){}};} } }
 `)
       fs.writeFileSync(join(directory, 'bootstrap/app.php'), `<?php return new class { function make($name) { if($name===\\Illuminate\\Contracts\\Console\\Kernel::class)return new class {function bootstrap(){}};return new $name();} };`)

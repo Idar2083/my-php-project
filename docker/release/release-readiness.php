@@ -25,7 +25,11 @@ try {
     if (!$disk instanceof AwsS3V3Adapter) {
         throw new RuntimeException();
     }
-    $disk->getClient()->listObjectsV2(['Bucket' => config('filesystems.disks.s3.bucket'), 'MaxKeys' => 1]);
+    $disk->getClient()->listObjectsV2([
+        'Bucket' => config('filesystems.disks.s3.bucket'),
+        'Prefix' => 'reports/',
+        'MaxKeys' => 1,
+    ]);
 } catch (Throwable) {
     fwrite(STDERR, "Release dependency readiness failed.\n");
     exit(1);

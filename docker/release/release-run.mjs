@@ -11,6 +11,19 @@ import { DockerCoordinator } from './coordinator-docker.mjs'
 import { applicationServices, infrastructureServices, descriptor, ReleaseRuntime } from './release-runtime.mjs'
 
 const offsets = { backup_ready: 0, migrating: 1, migrated: 2, starting: 3, verified: 4 }
+const schedulerRepairTarget = {
+  pipeline_id: '3128498011',
+  git_sha: 'c6f00d3ddd5c07e6a1cfbddae0e13eaf7c1d347c',
+}
+
+function assertSchedulerRepairTarget(manifest, state, plan) {
+  const matchesTarget = value => value?.pipeline_id === schedulerRepairTarget.pipeline_id &&
+    value.git_sha === schedulerRepairTarget.git_sha && value.deployment_config?.git_sha === schedulerRepairTarget.git_sha
+  const operation = state.operation?.manifest ?? state.current
+  ensure(matchesTarget(manifest) && matchesTarget(operation) && identity(operation) === identity(manifest), 'SCHEDULER_REPAIR_NOT_APPLICABLE')
+  if (plan) ensure(matchesTarget(plan.initial_state?.operation?.manifest) &&
+    identity(plan.initial_state.operation.manifest) === identity(manifest), 'SCHEDULER_REPAIR_NOT_APPLICABLE')
+}
 
 export function checkDatabase(configuration, inventory) {
   const postgres = Object.fromEntries(inventory.postgres.Config.Env.map(value => { const index = value.indexOf('=');return [value.slice(0, index), value.slice(index + 1)] }))
@@ -44,17 +57,20 @@ export function deploymentModel(configuration, source, images, operation) {
   return model
 }
 
-export function continueRelease(directory, manifest, bundle, runtime, backupRoot, driver) {
+export function continueRelease(directory, manifest, bundle, runtime, backupRoot, driver, repairScheduler = false) {
   assertOperationLock(directory)
   privateDirectory(directory); privateDirectory(backupRoot)
   let state = readState(directory)
   assertNoRecovery(directory, manifest)
   checkCandidate(state, manifest)
+  if (repairScheduler) assertSchedulerRepairTarget(manifest, state)
   const committed = !state.operation && state.current && identity(state.current) === identity(manifest)
   ensure(committed || (state.operation && offsets[state.operation.phase] !== undefined), 'RELEASE_REQUIRES_BACKUP_READY')
   const revision = committed ? state.revision - 5 : state.revision - offsets[state.operation.phase]
   const folder = join(directory, `launch-${identity(manifest)}-${revision}`)
   const planFile = join(folder, 'plan.json')
+  if (repairScheduler) ensure(fs.existsSync(planFile) &&
+    (state.operation?.phase === 'starting' || state.operation?.phase === 'verified' || committed), 'SCHEDULER_REPAIR_NOT_APPLICABLE')
   const configuration = driver.check(state, manifest, bundle, runtime)
   driver.images(manifest)
   if (!fs.existsSync(planFile)) {
@@ -80,12 +96,15 @@ export function continueRelease(directory, manifest, bundle, runtime, backupRoot
   }
   privateDirectory(folder)
   const plan = readJson(planFile)
+  if (repairScheduler) assertSchedulerRepairTarget(manifest, state, plan)
   ensure(plan.schema_version === 1 && plan.project === state.project && plan.operation_id === identity(manifest) &&
     plan.initial_state.operation.phase === 'backup_ready' && plan.initial_state.revision === revision &&
     (committed ? isDeepStrictEqual(state.previous, plan.initial_state.current) : (isDeepStrictEqual(state.current, plan.initial_state.current) && isDeepStrictEqual(state.previous, plan.initial_state.previous))), 'RELEASE_PLAN_CONFLICT')
   checkBackupCandidate(plan.initial_state, manifest, verifyBackup(plan.backup_path, driver.backup))
   const launch = new ReleaseRuntime(driver, folder, plan)
   launch.committed = committed
+  launch.loadSchedulerRepair()
+  if (repairScheduler && state.operation?.phase !== 'starting') ensure(launch.schedulerRepair, 'SCHEDULER_REPAIR_NOT_APPLICABLE')
   const guard = launch.guard.bind(launch)
   launch.guard = () => {
     ensure(configurationHash(driver.check(state, manifest, bundle, runtime), driver.backup.config, backupRoot) === plan.configuration_sha256, 'RELEASE_CONFIG_CHANGED')
@@ -98,6 +117,7 @@ export function continueRelease(directory, manifest, bundle, runtime, backupRoot
     persist(directory, state, next, phase === 'migrating' ? { backup: plan.backup_path } : {})
     state = next
   }
+  if (repairScheduler && state.operation?.phase === 'starting') launch.repairSchedulerHealthcheck()
   launch.guard()
   if (!committed) {
     if (state.operation.phase === 'backup_ready') transition('migrating')
@@ -116,12 +136,16 @@ export function continueRelease(directory, manifest, bundle, runtime, backupRoot
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const [command, directory, manifestPath, bundle, runtime, settingsPath, backupRoot, ...extra] = process.argv.slice(2)
-    ensure(command === 'continue' && backupRoot && !extra.length)
+    ensure(['continue', 'repair-scheduler-healthcheck'].includes(command) && backupRoot && !extra.length)
     const manifest = validateManifest(readJson(manifestPath))
     const driver = new DockerCoordinator(config(readJson(settingsPath)))
-    continueRelease(resolve(directory), manifest, resolve(bundle), resolve(runtime), resolve(backupRoot), driver)
+    continueRelease(resolve(directory), manifest, resolve(bundle), resolve(runtime), resolve(backupRoot), driver, command === 'repair-scheduler-healthcheck')
     console.log(JSON.stringify({ event: 'release_succeeded', release_id: identity(manifest) }))
-  } catch {
+  } catch (error) {
+    const repairErrors = ['SCHEDULER_REPAIR_NOT_APPLICABLE', 'SCHEDULER_REPAIR_INGRESS_ACTIVE',
+      'SCHEDULER_REPAIR_INTENT_CHANGED', 'SCHEDULER_REPAIR_SOURCE_CHANGED', 'SCHEDULER_REPAIR_STOP_FAILED',
+      'SCHEDULER_REPAIR_MODEL_CHANGED', 'SCHEDULER_REPAIR_CONTAINER_CHANGED', 'SCHEDULER_REPAIR_EXPLICIT_RESUME_REQUIRED']
+    if (repairErrors.includes(error?.message)) process.stderr.write(error.message + '\n')
     process.stderr.write('Release continuation failed: verify phase, operation journal, configuration, images and service status.\n')
     process.exitCode = 1
   }

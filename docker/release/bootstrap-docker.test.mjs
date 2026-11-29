@@ -30,6 +30,7 @@ test('real empty PostgreSQL bootstrap, Redis isolation lock, backup, readiness a
     DB_CONNECTION: 'pgsql', DB_HOST: 'postgres', DB_PORT: '5432', DB_DATABASE: 'bootstrap_test', DB_USERNAME: 'bootstrap_test', DB_PASSWORD: secret,
     POSTGRES_DB: 'bootstrap_test', POSTGRES_USER: 'bootstrap_test', POSTGRES_PASSWORD: secret, REDIS_PASSWORD: secret,
     RABBITMQ_USER: 'bootstrap_test', RABBITMQ_PASSWORD: secret, MINIO_ROOT_USER: 'bootstrap_test', MINIO_ROOT_PASSWORD: secret,
+    MINIO_APP_USER: 'app-bootstrap-test', MINIO_APP_PASSWORD: secret,
     MINIO_BUCKET: 'reports', NGINX_PORT: '80', PRODUCTS_CACHE_TTL: '3600', POSTGRES_PORT: '5432', REDIS_PORT: '6379',
     RABBITMQ_PORT: '5672', RABBITMQ_MANAGEMENT_PORT: '15672', MINIO_PORT: '9000', MINIO_CONSOLE_PORT: '9001' }
   fs.writeFileSync(runtime, Object.entries(values).map(([key, value]) => `${key}=${value}\n`).join(''), { mode: 0o600 })

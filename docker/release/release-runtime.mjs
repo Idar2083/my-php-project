@@ -9,6 +9,12 @@ export const applicationServices = ['php', 'report-worker', 'outbox-worker', 're
 export const infrastructureServices = ['postgres', 'redis', 'rabbitmq', 'minio']
 const migrationService = 'release-migration'
 const label = 'pizza.release-operation'
+const scheduler = 'report-scheduler'
+const repairIntent = 'scheduler-healthcheck-repair'
+const repairLabel = 'pizza.scheduler-healthcheck-repair'
+const correctedProbe = ['CMD', 'php', '-r', String.raw`if (str_replace("\0", " ", file_get_contents("/proc/1/cmdline")) !== "php /usr/local/bin/scheduler.php ") exit(1); foreach (explode(" ", trim(file_get_contents("/proc/1/task/1/children"))) as $pid) { $args = explode("\0", (string) @file_get_contents("/proc/$pid/cmdline")); if (in_array("queue:work", $args, true) && in_array("--queue=payments", $args, true)) exit(0); } exit(1);`]
+const brokenProbe = correctedProbe.map(value => value.replace(/\$(?:pid|args)\b/g, ''))
+const schedulerReceipts = new Set(['create-intent', 'created', 'start-intent', 'started'].map(name => name + '-' + scheduler))
 const unescape = value => typeof value === 'string' ? value.replaceAll('$$', '$') : String(value)
 
 export function descriptor(container) {
@@ -21,17 +27,61 @@ export function descriptor(container) {
 
 export class ReleaseRuntime {
   constructor(driver, directory, plan) { this.driver = driver; this.directory = directory; this.plan = plan }
-  read(name) { const path = join(this.directory, name + '.json'); return fs.lstatSync(path, { throwIfNoEntry: false }) === undefined ? null : readJson(path) }
+  readOriginal(name) {
+    const path = join(this.directory, name + '.json')
+    return fs.lstatSync(path, { throwIfNoEntry: false }) === undefined ? null : readJson(path)
+  }
+  receiptName(name) {
+    return this.schedulerRepair && schedulerReceipts.has(name) ? 'repaired-' + name : name
+  }
+  read(name) { return this.readOriginal(this.receiptName(name)) }
   record(name, data) {
     const existing = this.read(name)
     if (existing) ensure(isDeepStrictEqual(existing, data), 'RELEASE_JOURNAL_CONFLICT')
-    else savePlan(join(this.directory, name + '.json'), this.directory, data)
+    else savePlan(join(this.directory, this.receiptName(name) + '.json'), this.directory, data)
     return data
   }
   compose(args) {
-    ensure(jsonHash(readJson(join(this.directory, 'compose.json'))) === this.plan.compose_sha256, 'RELEASE_CONFIG_CHANGED')
+    const original = join(this.directory, 'compose.json')
+    const model = readJson(original)
+    ensure(jsonHash(model) === this.plan.compose_sha256, 'RELEASE_CONFIG_CHANGED')
+    let file = original
+    if (this.schedulerRepair && args[0] === 'create' && args.at(-1) === scheduler) {
+      const config = model.services[scheduler]
+      config.healthcheck.test = correctedProbe.map(value => value.replaceAll('$', () => '$$'))
+      config.labels[repairLabel] = this.schedulerRepair.old_id
+      file = join(this.directory, 'scheduler-healthcheck-compose.json')
+      if (!fs.existsSync(file)) savePlan(file, this.directory, model)
+      ensure(isDeepStrictEqual(readJson(file), model), 'SCHEDULER_REPAIR_MODEL_CHANGED')
+    }
     return this.driver.backup.run(['compose', '--project-name', this.plan.project, '--project-directory', this.plan.bundle,
-      '--env-file', '/dev/null', '-f', join(this.directory, 'compose.json'), ...args], { discardOutput: true })
+      '--env-file', '/dev/null', '-f', file, ...args], { discardOutput: true })
+  }
+  loadSchedulerRepair() {
+    const intent = this.readOriginal(repairIntent)
+    if (!intent) return
+    const created = this.readOriginal('created-' + scheduler)
+    const started = this.readOriginal('started-' + scheduler)
+    ensure(created && started?.id === created.id && /^[a-f0-9]{64}$/.test(created.id) &&
+      isDeepStrictEqual(intent, { operation_id: this.plan.operation_id, old_id: created.id }), 'SCHEDULER_REPAIR_INTENT_CHANGED')
+    this.schedulerRepair = intent
+  }
+  repairSchedulerHealthcheck() {
+    const services = this.guard()
+    const old = services[scheduler]
+    if (this.schedulerRepair && old?.Id !== this.schedulerRepair.old_id) return
+    ensure(!this.read('start-intent-nginx') && !services.nginx?.State.Running, 'SCHEDULER_REPAIR_INGRESS_ACTIVE')
+    this.migrationCompleted()
+    if (!this.schedulerRepair) {
+      ensure(this.read('started-' + scheduler)?.id === old?.Id && old?.State.Health?.Status === 'unhealthy' &&
+        isDeepStrictEqual(old.Config.Healthcheck.Test, brokenProbe), 'SCHEDULER_REPAIR_NOT_APPLICABLE')
+      this.record(repairIntent, { operation_id: this.plan.operation_id, old_id: old.Id })
+      this.loadSchedulerRepair()
+    }
+    if (old.State.Running) this.driver.backup.run(['stop', old.Id], { discardOutput: true })
+    const stopped = this.guard()[scheduler]
+    ensure(stopped?.Id === old.Id && stopped.State.Status === 'exited' && !stopped.State.Running, 'SCHEDULER_REPAIR_STOP_FAILED')
+    this.driver.backup.run(['rm', stopped.Id], { discardOutput: true })
   }
   inventory() {
     const ids = this.driver.backup.run(['ps', '-aq', '--filter', `label=com.docker.compose.project=${this.plan.project}`]).split(/\s+/).filter(Boolean)
@@ -53,6 +103,8 @@ export class ReleaseRuntime {
     for (const [key, value] of Object.entries(config.environment || {})) ensure(env[key] === unescape(value), 'RELEASE_ENVIRONMENT_CHANGED')
     if (config.command) ensure(isDeepStrictEqual(item.Config.Cmd, config.command.map(unescape)), 'RELEASE_COMMAND_CHANGED')
     if (config.entrypoint) ensure(isDeepStrictEqual(item.Config.Entrypoint, config.entrypoint.map(unescape)), 'RELEASE_ENTRYPOINT_CHANGED')
+    if (this.schedulerRepair && service === scheduler) ensure(item.Config.Labels[repairLabel] === this.schedulerRepair.old_id &&
+      isDeepStrictEqual(item.Config.Healthcheck?.Test, correctedProbe), 'SCHEDULER_REPAIR_CONTAINER_CHANGED')
     if (service !== migrationService) ensure(item.Config.Healthcheck?.Test?.[0] !== 'NONE' && item.Config.Healthcheck?.Test?.length, 'MISSING_RELEASE_HEALTHCHECK')
   }
   guard() {
@@ -60,7 +112,14 @@ export class ReleaseRuntime {
     for (const name of [...Object.keys(this.plan.source), migrationService]) {
       const item = services[name], created = this.read('created-' + name), intent = this.read('create-intent-' + name)
       if (name === migrationService && !item && this.committed && this.read('cleanup-intent')) continue
-      if (created) {
+      const repairingScheduler = this.schedulerRepair && name === scheduler
+      if (repairingScheduler && item?.Id === this.schedulerRepair.old_id) {
+        const original = this.readOriginal('created-' + scheduler)
+        const started = this.readOriginal('started-' + scheduler)
+        ensure(!created && !intent && isDeepStrictEqual({ ...descriptor(item), started_at: original.started_at, running: original.running }, original) &&
+          item.State.StartedAt === started.started_at && (item.State.Running || (item.State.Status === 'exited' && item.State.ExitCode === 0)),
+        'SCHEDULER_REPAIR_SOURCE_CHANGED')
+      } else if (created) {
         ensure(item && isDeepStrictEqual({ ...descriptor(item), started_at: '', running: false }, { ...created, started_at: '', running: false }), 'RELEASE_CONTAINER_CHANGED')
         if (applicationServices.includes(name) || name === migrationService) this.candidate(item, name)
       } else if (intent) {
@@ -68,7 +127,7 @@ export class ReleaseRuntime {
           this.candidate(item, name)
           ensure(item.State.Status === 'created', 'UNTRACKED_CONTAINER_START')
         } else if (item) ensure(isDeepStrictEqual(descriptor(item), this.plan.source[name]), 'SOURCE_CONTAINER_CHANGED')
-      } else if (this.plan.source[name]) ensure(item && isDeepStrictEqual(descriptor(item), this.plan.source[name]), 'SOURCE_CONTAINER_CHANGED')
+      } else if (this.plan.source[name] && !(repairingScheduler && !item)) ensure(item && isDeepStrictEqual(descriptor(item), this.plan.source[name]), 'SOURCE_CONTAINER_CHANGED')
       else ensure(!item, 'UNEXPECTED_MIGRATION_CONTAINER')
       if (!item) continue
       ensure(!item.State.Paused && !item.State.Restarting && !item.State.Dead && !item.State.OOMKilled && (item.RestartCount ?? 0) === 0, 'UNSAFE_RELEASE_CONTAINER')
@@ -89,8 +148,9 @@ export class ReleaseRuntime {
   create(service) {
     let services = this.guard()
     if (this.read('created-' + service)) return services[service]
-    this.record('create-intent-' + service, { operation_id: this.plan.operation_id, service })
     let item = services[service]
+    if (this.schedulerRepair && service === scheduler) ensure(item?.Id !== this.schedulerRepair.old_id, 'SCHEDULER_REPAIR_EXPLICIT_RESUME_REQUIRED')
+    this.record('create-intent-' + service, { operation_id: this.plan.operation_id, service })
     if (!item || item.Config.Labels[label] !== this.plan.operation_id) {
       this.compose(['create', '--no-build', '--pull', 'never', service])
       services = this.guard(); item = services[service]
@@ -147,6 +207,26 @@ export class ReleaseRuntime {
     ensure(result === '0' && item.State.Status === 'exited' && item.State.ExitCode === 0, 'RELEASE_MIGRATION_FAILED')
     this.record('migration-completed', descriptor(item))
   }
+  initializeMinioApplicationIdentity() {
+    const service = readJson(join(this.directory, 'compose.json')).services['minio-init']
+    const configuration_sha256 = jsonHash([service.image, service.environment, service.entrypoint])
+    const expected = { operation_id: this.plan.operation_id, configuration_sha256 }
+    const completed = this.read('minio-identity-completed')
+    if (completed) {
+      ensure(isDeepStrictEqual(completed, expected), 'MINIO_IDENTITY_RECEIPT_CHANGED')
+      return
+    }
+
+    const intent = this.read('minio-identity-intent')
+    if (intent) ensure(isDeepStrictEqual(intent, expected), 'MINIO_IDENTITY_INTENT_CHANGED')
+    else this.record('minio-identity-intent', expected)
+
+    // The one-shot uses only the existing mc image and network. It creates the
+    // bucket, converges the dedicated policy, and creates the user if absent.
+    // Replaying after interruption is safe and does not touch object data.
+    this.compose(['run', '--rm', '--no-deps', 'minio-init'])
+    this.record('minio-identity-completed', expected)
+  }
   migrationCompleted() {
     const item = this.guard()[migrationService]
     if (!item && this.committed && this.read('cleanup-intent') && this.read('migration-completed')) return
@@ -155,6 +235,7 @@ export class ReleaseRuntime {
   startApplication() {
     this.migrationCompleted()
     this.start('minio'); this.healthy(infrastructureServices)
+    if (!this.schedulerRepair) this.initializeMinioApplicationIdentity()
     this.create('php'); this.start('php'); this.healthy([...infrastructureServices, 'php'])
     this.driver.backup.run(['exec', this.guard().php.Id, 'php', 'artisan', 'migrate:status', '--no-ansi'], { discardOutput: true })
     this.dependencies()

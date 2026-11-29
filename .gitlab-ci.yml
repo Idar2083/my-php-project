@@ -224,6 +224,7 @@ release-checks:
     - |
       node --test --test-concurrency=1 \
         docker/release/runtime.test.mjs \
+        docker/release/release-readiness.test.mjs \
         docker/release/release.test.mjs \
         docker/release/release-test-diagnostics.test.mjs \
         docker/release/release-tags.test.mjs \
@@ -253,7 +254,7 @@ production-config:
       export DB_CONNECTION=pgsql DB_HOST=postgres DB_PORT=5432
       export DB_DATABASE=pizza_ci DB_USERNAME=pizza_ci DB_PASSWORD=ci-only
       export REDIS_PASSWORD=ci-only RABBITMQ_USER=pizza_ci RABBITMQ_PASSWORD=ci-only
-      export MINIO_ROOT_USER=pizza_ci MINIO_ROOT_PASSWORD=ci-only MINIO_BUCKET=reports
+      export MINIO_ROOT_USER=pizza_ci MINIO_ROOT_PASSWORD=ci-only MINIO_APP_USER=pizza-app-ci MINIO_APP_PASSWORD=ci-only-app MINIO_BUCKET=reports
       export NGINX_PORT=8080 PRODUCTS_CACHE_TTL=3600 COMPOSE_PROFILES=
     - docker compose --env-file .env -f docker-compose.yml config --quiet
     - docker compose --env-file .env --profile frontend -f docker-compose.yml config --quiet

@@ -170,7 +170,8 @@ test('release Compose removes builds/frontend and preserves production runtime c
     DB_CONNECTION: 'pgsql', DB_HOST: 'postgres', DB_PORT: '5432',
     DB_DATABASE: 'test', DB_USERNAME: 'test', DB_PASSWORD: 'public-test-only',
     REDIS_PASSWORD: 'public-test-only', RABBITMQ_USER: 'test', RABBITMQ_PASSWORD: 'public-test-only',
-    MINIO_ROOT_USER: 'test', MINIO_ROOT_PASSWORD: 'public-test-only', MINIO_BUCKET: 'reports',
+    MINIO_ROOT_USER: 'test', MINIO_ROOT_PASSWORD: 'public-test-only', MINIO_APP_USER: 'app-test',
+    MINIO_APP_PASSWORD: 'public-test-only-app', MINIO_BUCKET: 'reports',
     NGINX_PORT: '8080', PRODUCTS_CACHE_TTL: '3600', POSTGRES_PORT: '5432', REDIS_PORT: '6379',
     RABBITMQ_PORT: '5672', RABBITMQ_MANAGEMENT_PORT: '15672', MINIO_PORT: '9000', MINIO_CONSOLE_PORT: '9001',
   }
@@ -219,7 +220,8 @@ test('release Compose removes builds/frontend and preserves production runtime c
   assert.equal(compose(true, { NGINX_IMAGE: undefined }).status, 1)
   for (const key of ['APP_KEY', 'JWT_SECRET', 'APP_URL', 'NGINX_PORT', 'POSTGRES_DB', 'POSTGRES_USER',
     'POSTGRES_PASSWORD', 'DB_CONNECTION', 'DB_HOST', 'DB_PORT', 'DB_DATABASE', 'DB_USERNAME', 'DB_PASSWORD',
-    'REDIS_PASSWORD', 'RABBITMQ_USER', 'RABBITMQ_PASSWORD', 'MINIO_ROOT_USER', 'MINIO_ROOT_PASSWORD', 'MINIO_BUCKET', 'PRODUCTS_CACHE_TTL']) {
+    'REDIS_PASSWORD', 'RABBITMQ_USER', 'RABBITMQ_PASSWORD', 'MINIO_ROOT_USER', 'MINIO_ROOT_PASSWORD',
+    'MINIO_APP_USER', 'MINIO_APP_PASSWORD', 'MINIO_BUCKET', 'PRODUCTS_CACHE_TTL']) {
     for (const value of ['', undefined]) assert.equal(compose(true, { [key]: value }).status, 1, key)
   }
   const privateAccess = compose(true, { NGINX_PORT: '127.0.0.1:8080', APP_URL: 'http://127.0.0.1:8080' })
@@ -232,6 +234,21 @@ test('release Compose removes builds/frontend and preserves production runtime c
     assert.equal(release.services[name].environment.APP_URL, env.APP_URL)
     assert.equal(Object.hasOwn(release.services[name].environment, 'CACHE_STORE'), false)
   }
+  for (const name of ['php', 'report-worker']) {
+    assert.equal(release.services[name].environment.AWS_ACCESS_KEY_ID, env.MINIO_APP_USER)
+    assert.equal(release.services[name].environment.AWS_SECRET_ACCESS_KEY, env.MINIO_APP_PASSWORD)
+    assert.equal(Object.hasOwn(release.services[name].environment, 'MINIO_ROOT_USER'), false)
+    assert.equal(Object.hasOwn(release.services[name].environment, 'MINIO_ROOT_PASSWORD'), false)
+  }
+  for (const name of ['outbox-worker', 'report-scheduler']) {
+    assert.equal(Object.hasOwn(release.services[name].environment, 'AWS_ACCESS_KEY_ID'), false)
+    assert.equal(Object.hasOwn(release.services[name].environment, 'MINIO_ROOT_PASSWORD'), false)
+  }
+  const init = release.services['minio-init']
+  assert.equal(init.environment.MINIO_APP_USER, env.MINIO_APP_USER)
+  assert.ok(init.entrypoint.at(-1).includes('mc admin policy create'))
+  assert.ok(init.entrypoint.at(-1).includes('mc admin user add'))
+  assert.ok(init.entrypoint.at(-1).includes('mc admin policy attach'))
   const payments = compose(true, {
     YOOKASSA_ISOLATED_TEST_ENVIRONMENT: 'true', YOOKASSA_TEST_DATABASE_MARKER: 'fixture-marker', YOOKASSA_MODE: 'test', YOOKASSA_SHOP_ID: '12345', YOOKASSA_SECRET_KEY: 'test_compose_fixture',
     YOOKASSA_API_BASE_URL: 'https://api.yookassa.ru', YOOKASSA_TIMEOUT: '35', YOOKASSA_CONNECT_TIMEOUT: '5',

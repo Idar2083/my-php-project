@@ -10,7 +10,7 @@ case "${1-}" in
     status) [ "$#" -eq 2 ] || fail ;;
     check) [ "$#" -eq 5 ] || fail ;;
     cancel-prepared) [ "$#" -eq 4 ] || fail ;;
-    bootstrap|prepare-backup|backup|continue|rollback) [ "$#" -eq 7 ] || fail ;;
+    bootstrap|prepare-backup|backup|continue|repair-scheduler-healthcheck|rollback) [ "$#" -eq 7 ] || fail ;;
     recover) [ "$#" -eq 9 ] || [ "$#" -eq 10 ] || fail ;;
     accept-backup|mark-migrating) [ "$#" -eq 5 ] || fail ;;
     *) fail ;;
@@ -25,7 +25,7 @@ case "$1" in
     bootstrap) exec node "$script_directory/bootstrap.mjs" "$@" ;;
     recover) exec node "$script_directory/restore-release.mjs" "$@" ;;
     rollback) exec node "$script_directory/recovery.mjs" "$@" ;;
-    continue) exec node "$script_directory/release-run.mjs" "$@" ;;
+    continue|repair-scheduler-healthcheck) exec node "$script_directory/release-run.mjs" "$@" ;;
     prepare-backup|backup) exec node "$script_directory/coordinator.mjs" "$@" ;;
     accept-backup|mark-migrating) exec node "$script_directory/backup.mjs" "$@" ;;
 esac
