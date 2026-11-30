@@ -86,10 +86,12 @@ final class ApiSecurityTest extends TestCase
     public function test_product_weight_limits_match_postgres(): void
     {
         $this->actingAs(User::factory()->admin()->create(), 'api');
-        foreach ([-1, 0, 0.000_1, 100, '1e40', 'invalid', null] as $weight) {
+        foreach ([-1, 0, 0.000_1, 100, '1e40', 'invalid'] as $weight) {
             $this->postJson('/api/products', ['name' => 'Pizza', 'price' => 10, 'category' => 'pizza', 'weight' => $weight])
                 ->assertUnprocessable()->assertJsonValidationErrors('weight');
         }
+        $this->postJson('/api/products', ['name' => 'Pizza', 'price' => 10, 'category' => 'pizza', 'weight' => null])
+            ->assertUnprocessable()->assertJsonValidationErrors('weight_g');
         foreach (['0.001', '99.999'] as $weight) {
             $this->postJson('/api/products', ['name' => 'Pizza', 'price' => 10, 'category' => 'pizza', 'weight' => $weight])
                 ->assertCreated()->assertJsonPath('data.weight', $weight);

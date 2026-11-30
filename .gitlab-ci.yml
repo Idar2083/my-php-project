@@ -204,7 +204,8 @@ release-checks:
   stage: code-quality
   image: node:24-alpine
   before_script:
-    - apk add --no-cache util-linux docker-cli-compose openssh-client
+    - apk add --no-cache util-linux docker-cli-compose openssh-client php84
+    - ln -s /usr/bin/php84 /usr/local/bin/php
   script:
     - cd "$CI_PROJECT_DIR"
     - 'printf "Release checks SHA=%s pipeline=%s job=%s\n" "$CI_COMMIT_SHA" "$CI_PIPELINE_ID" "$CI_JOB_ID"'
