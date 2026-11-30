@@ -42,7 +42,9 @@ if (a[0] === 'compose') {
   if (a.includes('up')) { log('up'); process.exitCode = 23; }
   if (a.includes('down')) { log('down'); process.exitCode = 41; }
   if (a.includes('config')) {
-    for (const key of ['APP_KEY', 'JWT_SECRET']) if (process.env[key] === '') { console.error(key); process.exit(1); }
+    for (const key of ['APP_KEY', 'JWT_SECRET', 'MINIO_APP_USER', 'MINIO_APP_PASSWORD']) {
+      if (process.env[key] === '') { console.error(key); process.exit(1); }
+    }
     if (a.includes('--format')) say(JSON.stringify({ services: {
       php: { user: 'www-data', build: { target: 'prod' } },
       nginx: { build: { target: 'prod' }, ports: [{ host_ip: '127.0.0.1' }] },
