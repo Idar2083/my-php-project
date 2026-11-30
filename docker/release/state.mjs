@@ -385,7 +385,10 @@ export function checkCompose(state, manifest, bundle, runtime, environment = pro
     '-f', join(bundle, 'docker-compose.release.yml'), 'config', '--format', 'json',
   ], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 30000,
     env: composeProcessEnvironment(environment, manifest) })
-  requireCondition(result.status === 0)
+  if (result.status !== 0) {
+    const missing = /\brequired variable (MINIO_APP_USER|MINIO_APP_PASSWORD) is missing a value\b/.exec(result.stderr ?? '')
+    throw new Error(missing ? `MISSING_${missing[1]}` : 'COMPOSE_RENDER_FAILED')
+  }
   const config = JSON.parse(result.stdout)
   // A data recovery promotes fresh volumes atomically with state completion.
   // All future releases must use those volumes, never the damaged originals.

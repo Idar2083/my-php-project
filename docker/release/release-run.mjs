@@ -7,10 +7,12 @@ import { config, verifyBackup } from './backup.mjs'
 import { ensure, readJson } from './backup-format.mjs'
 import { backupRelease, configurationHash, jsonHash, privateDirectory, savePlan } from './coordinator.mjs'
 import { validate as validateManifest } from './manifest.mjs'
-import { DockerCoordinator } from './coordinator-docker.mjs'
+import { atReleaseStage, DockerCoordinator } from './coordinator-docker.mjs'
 import { applicationServices, infrastructureServices, descriptor, ReleaseRuntime } from './release-runtime.mjs'
 
 const offsets = { backup_ready: 0, migrating: 1, migrated: 2, starting: 3, verified: 4 }
+const postCommitStage = 'post-commit-finalization'
+const postCommitDiagnostic = `Production release failed [coordinator] stage=${postCommitStage}`
 const schedulerRepairTarget = {
   pipeline_id: '3128498011',
   git_sha: 'c6f00d3ddd5c07e6a1cfbddae0e13eaf7c1d347c',
@@ -128,8 +130,10 @@ export function continueRelease(directory, manifest, bundle, runtime, backupRoot
     transition('committed')
     launch.committed = true
   } else launch.health()
-  launch.cleanup()
-  launch.record('release-succeeded', { event: 'release_succeeded', project: state.project, release_id: identity(manifest), revision: state.revision })
+  atReleaseStage(postCommitStage, () => {
+    launch.cleanup()
+    launch.record('release-succeeded', { event: 'release_succeeded', project: state.project, release_id: identity(manifest), revision: state.revision })
+  })
   return state
 }
 
@@ -146,6 +150,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       'SCHEDULER_REPAIR_INTENT_CHANGED', 'SCHEDULER_REPAIR_SOURCE_CHANGED', 'SCHEDULER_REPAIR_STOP_FAILED',
       'SCHEDULER_REPAIR_MODEL_CHANGED', 'SCHEDULER_REPAIR_CONTAINER_CHANGED', 'SCHEDULER_REPAIR_EXPLICIT_RESUME_REQUIRED']
     if (repairErrors.includes(error?.message)) process.stderr.write(error.message + '\n')
+    if (error?.message === postCommitDiagnostic) process.stderr.write(postCommitDiagnostic + '\n')
     process.stderr.write('Release continuation failed: verify phase, operation journal, configuration, images and service status.\n')
     process.exitCode = 1
   }

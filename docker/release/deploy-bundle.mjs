@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
+import { checkedImageDiagnostic } from './image-diagnostics.mjs'
 import { validate } from './manifest.mjs'
 import { publishedManifest } from './published-manifest.mjs'
 
@@ -13,6 +14,7 @@ export const bundleFiles = [
     'restore-runtime.mjs', 'restore-data.mjs', 'release.sh', 'backup.sh',
     'release-readiness.php', 'minio-service-check.php', 'minio-snapshot.php'].map(name => 'docker/release/' + name),
 ].sort()
+const extendedBundleFiles = [...bundleFiles, 'docker/release/image-diagnostics.mjs'].sort()
 export const hash = value => createHash('sha256').update(value).digest('hex')
 export function requireValue(condition) { if (!condition) throw new Error('DEPLOY_VALIDATION_FAILED') }
 export function serverRoot(root) {
@@ -34,7 +36,8 @@ export function validateBundle(bundle, expected) {
   const manifest = validate(bundle.manifest)
   requireValue(manifest.git_sha === expected.sha && manifest.pipeline_id === expected.pipeline)
   for (const service of ['php', 'nginx']) requireValue(manifest.images[service].startsWith(expected.registry + '/' + service + '@sha256:'))
-  requireValue(bundle.files && Object.keys(bundle.files).sort().join() === bundleFiles.join())
+  const inventory = bundle.files && JSON.stringify(Object.keys(bundle.files).sort())
+  requireValue(inventory === JSON.stringify(bundleFiles) || inventory === JSON.stringify(extendedBundleFiles))
   for (const file of Object.values(bundle.files)) {
     requireValue(file && Object.keys(file).sort().join() === 'content,sha256' && typeof file.content === 'string' && hash(file.content) === file.sha256)
   }
@@ -59,8 +62,15 @@ export function parseBundle(bytes, expected, checksum) {
   return validateBundle(JSON.parse(bytes), expected)
 }
 // Used on both sides of SSH. Reject partial lines and arbitrary stderr.
-export function imageFailureDiagnostic(line) {
+export function imageFailureDiagnostic(line, registry, images) {
+  const detailed = checkedImageDiagnostic(line, registry, images)
+  if (detailed) return detailed
   const match = /^Production release failed \[image-acquisition\] stage=(?:(docker-version|images-ready-persist)|(php|nginx)-(?:pull|inspect) image=\2)(?: exit_code=(?:0|[1-9][0-9]{0,2}))? reason=(?:platform|image-mismatch|invalid-response|state-write|storage-full|timeout|docker-unavailable|registry-access|network|unknown)$/.exec(line)
+  return match && match[0] === line ? match[0] : undefined
+}
+
+export function releaseFailureDiagnostic(line) {
+  const match = /^Production release failed \[coordinator\] stage=(?:compose-check(?: reason=(?:MISSING_MINIO_APP_USER|MISSING_MINIO_APP_PASSWORD|COMPOSE_RENDER_FAILED))?|source-inventory(?: reason=(?:WRITER_UNSAFE|DUPLICATE_WRITER|SOURCE_RELEASE_MISMATCH|RELEASE_IMAGE_NOT_AVAILABLE|INVALID_POSTGRES_SOURCE|INVALID_MINIO_SOURCE|UNKNOWN_PROJECT_SERVICE|MISSING_OR_DUPLICATE_SERVICE))?|prepared-persist|post-commit-finalization)$/.exec(line)
   return match && match[0] === line ? match[0] : undefined
 }
 

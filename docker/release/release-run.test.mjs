@@ -24,6 +24,7 @@ function execute(directory, operation = 'continueRelease', code = '', repair = f
     encoding: 'utf8', timeout: 20000, env: { PATH: process.env.PATH, TEST_DIRECTORY: directory, TEST_CODE: `
       import fs from 'node:fs';
       import {fixtureFailure} from ${JSON.stringify(new URL('./release-test-diagnostics.mjs', import.meta.url).href)};
+      import {releaseFailureDiagnostic} from ${JSON.stringify(new URL('./deploy-bundle.mjs', import.meta.url).href)};
       import {backupRelease} from ${JSON.stringify(coordinator)};
       import {continueRelease} from ${JSON.stringify(continuation)};
       import {FakeReleaseDriver} from ${JSON.stringify(support)};
@@ -32,7 +33,7 @@ function execute(directory, operation = 'continueRelease', code = '', repair = f
       const manifest=${JSON.stringify(manifest)};
       ${code}
       try { await ${operation}(directory,manifest,'unused-bundle','unused-runtime',directory+'/backup',driver,${repair}) }
-      catch(error) {process.stderr.write(fixtureFailure(error, '${operation}'));process.exitCode=1}
+      catch(error) {process.stderr.write(releaseFailureDiagnostic(error.message) ?? fixtureFailure(error, '${operation}'));process.exitCode=1}
     ` },
   })
   if (result.error) throw result.error
@@ -286,7 +287,9 @@ for (const phase of ['migrating', 'migrated', 'starting', 'verified', 'committed
 
 test('cleanup failure is retryable after commit without repeating migration/start or claiming success', () => fixture(directory => {
   change(directory, { fail: 'cleanup' })
-  assert.equal(execute(directory).status, 1)
+  const failed = execute(directory)
+  assert.equal(failed.status, 1)
+  assert.match(failed.stderr, /\[coordinator\] stage=post-commit-finalization$/)
   assert.equal(state(directory).operation, null)
   assert.equal(fs.existsSync(join(folder(directory), 'release-succeeded.json')), false)
   change(directory, { fail: null, calls: [] })
@@ -389,10 +392,7 @@ test('a source PHP database different from the backed-up PostgreSQL is rejected 
   assert.equal(read(directory).calls.some(call => call.startsWith('start:') || call === 'migration'), false)
 }))
 
-test('release.sh continue executes the CLI to release_succeeded with fake Docker, without module-cycle deadlock', () => fixture(directory => {
-  change(directory, { fail: 'create:release-migration' })
-  assert.equal(execute(directory).status, 1)
-  change(directory, { fail: null })
+function runCli(directory, command = 'continue') {
   fs.writeFileSync(join(directory, 'manifest.json'), JSON.stringify(manifest))
   const sources = read(directory).containers
   fs.writeFileSync(join(directory, 'settings.json'), JSON.stringify({ schema_version: 1, project: baseline.project,
@@ -412,15 +412,46 @@ test('release.sh continue executes the CLI to release_succeeded with fake Docker
       else if(args[0]==='run'&&args.includes('pg_restore')){driver.hit('toc');output='';}
       else output=driver.run(args);
       process.stdout.write(output??'');
-    }catch{process.exitCode=1;}
+    }catch{process.stderr.write('PRIVATE_DOCKER_CANARY\\n');process.exitCode=1;}
   `)
   const quote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'"
   fs.writeFileSync(join(bin, 'docker'), `#!/bin/sh\nexec ${quote(process.execPath)} -- ${quote(shim)} "$@"\n`, { mode: 0o700 })
   const script = fileURLToPath(new URL('./release.sh', import.meta.url))
-  const args = [script, 'continue', directory, join(directory, 'manifest.json'), 'unused-bundle', 'unused-runtime', join(directory, 'settings.json'), join(directory, 'backup')]
-  const result = spawnSync('sh', args, { encoding: 'utf8', timeout: 90000, env: { PATH: `${bin}:${process.env.PATH}`, HOME: directory } })
+  const args = [script, command, directory, join(directory, 'manifest.json'), 'unused-bundle', 'unused-runtime', join(directory, 'settings.json'), join(directory, 'backup')]
+  return spawnSync('sh', args, { encoding: 'utf8', timeout: 90000, env: { PATH: `${bin}:${process.env.PATH}`, HOME: directory } })
+}
+
+test('release.sh continue executes the CLI to release_succeeded with fake Docker, without module-cycle deadlock', () => fixture(directory => {
+  change(directory, { fail: 'create:release-migration' })
+  assert.equal(execute(directory).status, 1)
+  change(directory, { fail: null })
+  const result = runCli(directory)
   assert.equal(result.status, 0, JSON.stringify({ error: result.error?.message, stderr: result.stderr, phase: state(directory).operation?.phase, lastCalls: read(directory).calls.slice(-8) }))
   assert.equal(JSON.parse(result.stdout).event, 'release_succeeded')
   assert.equal(state(directory).operation, null)
   assert.equal(result.stdout.includes('public-fixture'), false)
 }))
+
+for (const [command, setup] of [['continue', fixture], ['repair-scheduler-healthcheck', schedulerRepairFixture]]) {
+  test(`release.sh ${command} reports a fixed post-commit diagnostic without Docker output`, () => setup(directory => {
+    const repair = command === 'repair-scheduler-healthcheck'
+    if (repair) {
+      assert.equal(execute(directory).status, 1)
+      assert.equal(state(directory).operation.phase, 'starting')
+    }
+    change(directory, { fail: 'cleanup' })
+    assert.equal(execute(directory, 'continueRelease', '', repair).status, 1)
+    assert.deepEqual(state(directory).current, manifest)
+    assert.equal(state(directory).operation, null)
+    assert.equal(fs.existsSync(join(folder(directory), 'release-succeeded.json')), false)
+    change(directory, { calls: [] })
+    const result = runCli(directory, command)
+    assert.equal(result.error, undefined)
+    assert.equal(result.status, 1)
+    assert.equal(result.stdout, '')
+    assert.equal(result.stderr, 'Production release failed [coordinator] stage=post-commit-finalization\n' +
+      'Release continuation failed: verify phase, operation journal, configuration, images and service status.\n')
+    assert.ok(read(directory).calls.includes('cleanup'))
+    assert.equal(read(directory).calls.some(call => call === 'migration' || call.startsWith('start:')), false)
+  }))
+}

@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { join, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { hash, imageFailureDiagnostic, parseBundle, readPrivateFile, requireValue, serverRoot } from './deploy-bundle.mjs'
+import { hash, imageFailureDiagnostic, parseBundle, readPrivateFile, releaseFailureDiagnostic, requireValue, serverRoot } from './deploy-bundle.mjs'
 
 function privateDirectory(path) {
   const stat = fs.lstatSync(path)
@@ -68,8 +68,8 @@ export async function receive(root, bytes, expected, checksum, load = async path
   return runCoordinator(api, directory, bundle.manifest, destination, runtime, join(root, 'shared/backups'), driver)
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [root, tag, sha, pipeline, registry, checksum, ...extra] = process.argv.slice(2)
   try {
-    const [root, tag, sha, pipeline, registry, checksum, ...extra] = process.argv.slice(2)
     requireValue(extra.length === 0 && /^[a-f0-9]{64}$/.test(checksum))
     const chunks = [], buffer = Buffer.alloc(65536)
     let size = 0, count
@@ -79,9 +79,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     await receive(root, Buffer.concat(chunks), { tag, sha, pipeline, registry }, checksum)
     console.log('Production release readiness and coordinator completion confirmed.')
   } catch (error) {
-    const imageFailure = imageFailureDiagnostic(error?.message)
-    if (imageFailure) process.stderr.write(imageFailure + '\n')
-    process.stderr.write(error.message === 'FIRST_BOOTSTRAP_REQUIRED'
+    const diagnostic = imageFailureDiagnostic(error?.message, registry) ?? releaseFailureDiagnostic(error?.message)
+    if (diagnostic) process.stderr.write(diagnostic + '\n')
+    process.stderr.write(error?.message === 'FIRST_BOOTSTRAP_REQUIRED'
       ? 'Validated bundle delivered. Manual first bootstrap is required; no production services were started.\n'
       : 'Production release stopped. Preserve release bundle, state, backup and journals; inspect coordinator status.\n')
     process.exitCode = 1

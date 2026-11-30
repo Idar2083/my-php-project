@@ -7,7 +7,7 @@ import { advance, assertOperationLock, assertNoRecovery, begin, checkBackupCandi
 import { checkBackupReadiness, config, createBackup, preflight, recordVerifiedBackup, restoreTest, verifyBackup } from './backup.mjs'
 import { ensure, readJson, savePlan } from './backup-format.mjs'
 import { validate as validateManifest } from './manifest.mjs'
-import { atImageStage, DockerCoordinator } from './coordinator-docker.mjs'
+import { atImageStage, atReleaseStage, DockerCoordinator } from './coordinator-docker.mjs'
 
 export function privateDirectory(directory) {
   const stat = fs.lstatSync(directory)
@@ -33,11 +33,14 @@ function prepare(directory, manifest, bundle, runtime, backupRoot, driver, inclu
   ensure(driver.backup.config.project === state.project, 'BACKUP_PROJECT_MISMATCH')
   ensure(!state.operation || ['prepared', 'images_ready', 'quiescing', 'quiesced', ...(includeBackup ? ['backup_ready'] : [])].includes(state.operation.phase), 'UNSUPPORTED_RELEASE_PHASE')
   const next = begin(state, manifest)
-  const configuration = driver.check(state, manifest, bundle, runtime)
+  const configuration = atReleaseStage('compose-check', () => driver.check(state, manifest, bundle, runtime))
   // An already committed release is never quiesced again by a retry.
   if (!next.operation) return state
-  driver.snapshot(state)
-  if (!state.operation) { persist(directory, state, next); state = next }
+  atReleaseStage('source-inventory', () => driver.snapshot(state))
+  if (!state.operation) {
+    atReleaseStage('prepared-persist', () => persist(directory, state, next))
+    state = next
+  }
   if (state.operation.phase === 'prepared') {
     driver.images(manifest, true)
     state = atImageStage('images-ready-persist', () => {

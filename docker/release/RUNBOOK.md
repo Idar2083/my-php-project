@@ -139,9 +139,18 @@ DEPLOY_ROOT/
     backups/
 ```
 
-На VPS из заранее просмотренного коммита установить **пять доверенных файлов**
-в `DEPLOY_ROOT/deploy-tools/`: `deploy-server.sh`, `deploy-server.mjs`,
-`deploy-bundle.mjs`, `manifest.mjs`, `published-manifest.mjs` из `docker/release/`.
+Соберите серверный комплект из чистого checkout проверенного коммита.
+Укажите в `DEPLOY_TOOLS_ARCHIVE` абсолютный путь к новому локальному архиву.
+
+~~~sh
+tar -C docker/release -cf "${DEPLOY_TOOLS_ARCHIVE:?Set a new absolute archive path}" \
+  deploy-server.sh deploy-server.mjs deploy-bundle.mjs manifest.mjs \
+  published-manifest.mjs image-diagnostics.mjs
+~~~
+
+Все шесть файлов устанавливаются вместе в `DEPLOY_ROOT/deploy-tools/`.
+GitLab публикует образы и release manifest. Bundle кандидата отправляется по
+SSH отдельно и серверный комплект не заменяет.
 Адаптер не загружается и не запускается из непроверенного stdin. Обновлять эти
 файлы отдельно после review, совместимым комплектом; смена протокола требует
 обновления адаптера до следующего тега. Скрипты запускаются через sh/node,
@@ -152,6 +161,78 @@ executable bit не требуется. Не разрешать посторон
 `[image-acquisition]` из того же проверенного набора. CI передаёт только этап,
 имя сервиса, доступный код выхода Docker и фиксированную категорию ошибки.
 Обновление кандидата само по себе не обновляет установленные `deploy-tools`.
+
+Для идентификации установленного комплекта сравнивайте SHA-256 всех его файлов
+с одним проверенным исходным комплектом и записывайте исходный Git SHA в
+операторском журнале. Сверяйте дополнительные модули, если инструменты их
+импортируют. Поддержка старого формата bundle проверяется отдельно от поддержки
+новых диагностических строк в CI. Серверный валидатор принимает базовый набор
+файлов и тот же набор с `docker/release/image-diagnostics.mjs`. Контрольные
+суммы каждого файла и привязка к тегу, SHA и pipeline обязательны в обоих случаях.
+
+CI и ручные команды `release.sh continue` и `release.sh repair-scheduler-healthcheck`
+передают фиксированную строку `[coordinator] stage=post-commit-finalization`, если
+current уже зафиксирован, а очистка или запись receipt завершилась ошибкой.
+Команды возвращают ошибку без исходного вывода Docker. При ошибочном либо
+прерванном SSH-ответе сверяйте current, revision, operation и
+receipt с identity исходного кандидата до следующего действия. В частности,
+успех повторного чтения state после разрыва SSH не заменяет проверку receipt
+и health. Для уже зафиксированного кандидата продолжение тем же комплектом и
+той же identity повторно проверяет health и завершает финализацию без
+повторной миграции. Для `starting` ниже описан отдельный узкий сценарий.
+
+Для проверки расширенного формата используйте две локальные копии проверенных
+исходников. В первой нужны установленные `deploy-server.mjs`, `deploy-bundle.mjs`,
+`manifest.mjs`, `published-manifest.mjs`, `image-diagnostics.mjs` и любые
+дополнительные относительные импорты этих файлов. Во второй нужен полный
+исходный набор базового bundle. Его состав для этого валидатора можно
+получить без чтения production-конфигурации:
+
+~~~sh
+node --input-type=module -e 'import {bundleFiles} from "./docker/release/deploy-bundle.mjs"; console.log(bundleFiles.join("\n"))'
+~~~
+
+Сверьте обе копии с известными хешами и просмотрите исходники перед запуском
+теста, так как Node выполняет код верхнего уровня при импорте. В качестве
+исходников bundle можно использовать базовый `v1.0.13`. Тест берёт подлинный
+`image-diagnostics.mjs` из копии установленных инструментов и собирает
+расширенный вариант локально. По SSH копируйте только исходники, без `.env`,
+`runtime.env`, журналов и backup settings.
+
+Пример копирования для Bash с уже настроенным SSH-доступом. Замените
+`bundle_name` именем проверенного bundle перед выполнением.
+Команды только читают исходники на VPS и записывают локальную копию.
+
+~~~bash
+(
+  set -euo pipefail
+  umask 077
+  bundle_name='vX.Y.Z-PIPELINE'
+  [[ $bundle_name =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]]
+  evidence=$(mktemp -d)
+  mkdir "$evidence/tools" "$evidence/bundle"
+  host=deploy@tsimib20.fvds.ru
+  for f in deploy-server.mjs deploy-bundle.mjs manifest.mjs published-manifest.mjs image-diagnostics.mjs; do
+    scp -B -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+      "$host:/srv/pizza/deploy-tools/$f" "$evidence/tools/"
+  done
+  inventory=$(node --input-type=module -e 'import {bundleFiles} from "./docker/release/deploy-bundle.mjs"; console.log(bundleFiles.join("\n"))')
+  while IFS= read -r f; do
+    mkdir -p "$(dirname "$evidence/bundle/$f")"
+    scp -B -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+      "$host:/srv/pizza/releases/$bundle_name/$f" "$evidence/bundle/$f"
+  done <<< "$inventory"
+  printf '%s\n' "$evidence"
+)
+~~~
+
+~~~sh
+RELEASE_EXTENDED_TOOLS_DIR=/absolute/path/to/reviewed-tools \
+RELEASE_EXTENDED_BUNDLE_DIR=/absolute/path/to/reviewed-extended-bundle \
+node --test --test-name-pattern='reviewed extended bundle' docker/release/deploy-ssh.test.mjs
+~~~
+
+Пропуск этого теста означает, что расширенный комплект ещё не проверен.
 
 До первого bootstrap подготовить `shared/runtime.env` (0600) с **полной** конфигурацией Compose:
 параметры из существующего корневого `.env`, NGINX_PORT, APP_URL, постоянные APP_KEY и
