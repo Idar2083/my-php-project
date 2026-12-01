@@ -34,13 +34,13 @@ class OrderController extends Controller
         /**
          * @var array{
          *     delivery_method: string,
-         *      region: string,
-         *      city: string,
-         *      street: string,
-         *      house: string,
+         *      region?: string|null,
+         *      city?: string|null,
+         *      street?: string|null,
+         *      house?: string|null,
          *      entrance?: string|null,
          *      apartment?: string|null,
-         *      postal_code: string
+         *      postal_code?: string|null
          *  } $validated
          */
         $validated = $request->validated();
@@ -54,15 +54,11 @@ class OrderController extends Controller
             $request->validated('payment_method'),
             $request->validated('checkout_cart'),
         );
-        $resource = new OrderResource($order);
+        $result = $this->onlinePayments->submit($payment);
+        $order->refresh()->loadMissing('items.product');
 
-        if ($payment !== null) {
-            $result = $this->onlinePayments->submit($payment);
-            $order->refresh()->loadMissing('items.product');
-            $resource->additional(['payment' => (new PaymentCreationResource($result))->resolve($request)]);
-        }
-
-        return $resource;
+        return (new OrderResource($order))
+            ->additional(['payment' => (new PaymentCreationResource($result))->resolve($request)]);
     }
 
     public function index(IndexOrdersRequest $request): AnonymousResourceCollection
@@ -95,7 +91,10 @@ class OrderController extends Controller
 
     public function checkoutOptions(): JsonResponse
     {
-        return response()->json(['online_payment_available' => $this->onlinePayments->isAvailable()]);
+        return response()->json([
+            'online_payment_available' => $this->onlinePayments->isAvailable(),
+            'pickup_address' => config('orders.pickup_address'),
+        ]);
     }
 
     public function updateStatus(

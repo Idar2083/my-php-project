@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, provide, reactive, ref, watch, nextTick } from 'vue'
 import { createApi, resource } from './api/client.js'
 import ShopHome from './components/ShopHome.vue'
+import { cartExceedsLimits, limitMessage, visibleCart } from './cartLimits.js'
 import Catalog from './components/Catalog.vue'
 import AuthForm from './components/AuthForm.vue'
 import CartView from './components/CartView.vue'
@@ -15,7 +16,6 @@ import AboutPage from './components/AboutPage.vue'
 import BrandMascot from './components/BrandMascot.vue'
 import PaymentOrderView from './components/PaymentOrderView.vue'
 import { redirectToPayment } from './paymentNavigation.js'
-import OrderDetails from './components/OrderDetails.vue'
 import { useGuestCart } from './guestCart.js'
 const view = ref('home')
 const category = ref('all')
@@ -37,8 +37,8 @@ const submitting = ref(false)
 const uncertain = ref(false)
 const completedOrder = ref(null)
 const checkoutAttempt = ref(null)
-const paymentMethod = ref('manual')
 const onlineAvailable = ref(false)
+const pickupAddress = ref(null)
 const paymentOrderId = ref(null)
 const initialPayment = ref(null)
 const returnId = new URL(window.location.href).searchParams.get('payment_order')
@@ -58,6 +58,7 @@ const server = useServerCart(api, () => user.value?.id)
 const serverItems = computed(() => server.cart.value?.items)
 const count = computed(() => user.value ? server.count.value : guestCount.value)
 const shownItems = computed(() => user.value ? serverItems.value : guestItems.value)
+const effectiveItems = computed(() => visibleCart(shownItems.value, user.value ? server.pending : null, server.paused))
 const locked = computed(() => busy.value || submitting.value)
 watch(view, async (current, previous) => {
   if (previous === 'catalog') catalogPosition.value = window.scrollY || 0
@@ -80,7 +81,6 @@ function clearSession() {
   submitting.value = false
   completedOrder.value = null
   checkoutAttempt.value = null
-  paymentMethod.value = 'manual'
   initialPayment.value = null
   importError.value = null
   catalogFeedback.value = null
@@ -227,7 +227,8 @@ async function addProduct(product, quantity) {
 }
 
 async function startCheckout() {
-  if (locked.value || restoring.value || server.loading.value || !shownItems.value?.length) return
+  if (locked.value || restoring.value || server.loading.value || !shownItems.value?.length ||
+    Object.keys(server.pending).length || cartExceedsLimits(effectiveItems.value)) return
   if (!user.value) {
     checkoutPending.value = true
     navigate('login')
@@ -244,8 +245,8 @@ async function startCheckout() {
     checkoutPending.value = false
     const options = await api.request('/orders/checkout-options').catch(() => null)
     if (!user.value) return
+    pickupAddress.value = options?.pickup_address ?? null
     onlineAvailable.value = options?.online_payment_available === true
-    if (!onlineAvailable.value && !checkoutAttempt.value) paymentMethod.value = 'manual'
     view.value = 'checkout'
   } finally { busy.value = false }
 }
@@ -316,12 +317,13 @@ function restoreOrderReview(id) {
     if (sessionStorage.getItem(`pizza.order-review.${id}`)) uncertain.value = true
     if (!checkoutAttempt.value) {
       const saved = JSON.parse(sessionStorage.getItem(`pizza.checkout.${id}`))
-      if (saved?.key && ['manual', 'online'].includes(saved.body?.payment_method)) {
+      if (saved?.body?.payment_method === 'manual') {
+        clearCheckout()
+      } else if (saved?.key && saved.body?.payment_method === 'online') {
         checkoutAttempt.value = saved
         uncertain.value = true
         address.value = { ...saved.body }
         delete address.value.payment_method
-        paymentMethod.value = saved.body.payment_method
       }
     }
   } catch { /* A corrupt draft cannot be replayed. */ }
@@ -343,18 +345,12 @@ function clearCheckout() {
   try { sessionStorage.removeItem(`pizza.checkout.${id}`) } catch { /* The order was confirmed. */ }
 }
 
-function showConfirmedOrder(order, payment = null) {
+function showCheckoutPayment(order, payment) {
   clearCheckout()
-  completedOrder.value = order
   address.value = { delivery_method: 'delivery' }
-  error.value = null
-  notice.value = `Заказ №${order.id} оформлен.`
-  if (payment) {
-    openPayment(order.id, order, payment)
-    if (payment.status === 'pending') redirectToPayment(payment.confirmation_url)
-  } else {
-    view.value = 'confirmation'
-  }
+  notice.value = ''
+  openPayment(order.id, order, payment)
+  if (payment.status === 'pending' && payment.confirmation_url) redirectToPayment(payment.confirmation_url)
   void server.refresh()
 }
 
@@ -375,7 +371,7 @@ function openCheckoutRecovery() {
 
 async function submitOrder(replay = false) {
   if (locked.value || !user.value || (replay ? !checkoutAttempt.value : uncertain.value ||
-    server.loading.value || !serverItems.value?.length)) return
+    !onlineAvailable.value || server.loading.value || !serverItems.value?.length)) return
   const revision = sessionRevision
   submitting.value = true
   error.value = null
@@ -386,14 +382,21 @@ async function submitOrder(replay = false) {
         if (revision === sessionRevision) error.value = server.error.value ?? new Error('Не удалось проверить корзину.')
         return
       }
-      if (before !== cartSignature()) {
+      if (before !== cartSignature() || Object.keys(server.pending).length) {
         view.value = 'cart'
         error.value = new Error('Корзина изменилась. Проверьте состав перед оформлением.')
         return
       }
+      if (cartExceedsLimits(serverItems.value)) {
+        view.value = 'cart'
+        throw new Error(limitMessage)
+      }
       const draft = {
         key: crypto.randomUUID(), cart: before,
-        body: { ...address.value, payment_method: paymentMethod.value },
+        body: {
+          ...(address.value.delivery_method === 'pickup' ? { delivery_method: 'pickup' } : address.value),
+          payment_method: 'online',
+        },
       }
       try { sessionStorage.setItem(`pizza.checkout.${user.value.id}`, JSON.stringify(draft)) }
       catch { throw new Error('Не удалось сохранить отправку. Проверьте настройки хранилища браузера.') }
@@ -406,10 +409,10 @@ async function submitOrder(replay = false) {
     if (revision !== sessionRevision) return
     if (!order.id || !Array.isArray(order.items) || !order.status ||
       order.total_price == null || !Number.isFinite(Number(order.total_price)) ||
-      (body.payment_method === 'online' && result.payment?.order_id !== order.id)) {
+      (order.payment_method !== 'online' || result.payment?.order_id !== order.id)) {
       throw new Error('Неполный ответ заказа.')
     }
-    showConfirmedOrder(order, result.payment)
+    showCheckoutPayment(order, result.payment)
   } catch (failure) {
     if (revision !== sessionRevision) return
     if (replay && failure.status === 422 && failure.fields?.cart) {
@@ -418,8 +421,10 @@ async function submitOrder(replay = false) {
     } else if (!replay && failure.status && failure.status < 500 && failure.status !== 429) {
       clearCheckout()
     }
-    error.value = uncertain.value
-      ? new Error('Не удалось подтвердить, создан ли заказ. Повторите ту же отправку или проверьте историю заказов.')
+    error.value = uncertain.value && failure.status !== 409
+      ? new Error(failure.status === 503
+        ? 'Онлайн-оплата временно недоступна. Повторите ту же отправку позже или проверьте историю заказов.'
+        : 'Не удалось подтвердить, создан ли заказ. Повторите ту же отправку или проверьте историю заказов.')
       : failure
   } finally {
     if (revision === sessionRevision) submitting.value = false
@@ -430,9 +435,6 @@ async function verifyOrderState() {
   await server.refresh()
 }
 
-function confirmOrderFromHistory(order) {
-  if (view.value === 'orders' && uncertain.value && user.value && checkoutAttempt.value?.body.payment_method !== 'online') showConfirmedOrder(order)
-}
 async function logout() {
   if (locked.value) return
   busy.value = true; error.value = null
@@ -479,9 +481,9 @@ async function logout() {
     <main id="shop-main">
       <ShopHome v-if="view === 'home'" @browse="openCategory" @news="navigate('news')" />
       <KeepAlive>
-        <Catalog v-if="view === 'catalog' || view === 'home'" :featured="view === 'home'" v-model:category="category"
-          @browse="openCategory" :busy="locked || restoring || adding || (!!user && server.loading.value)"
-          :items="shownItems" :feedback="catalogFeedback" @add="addProduct" @cart="navigate('cart')" />
+        <Catalog v-if="view === 'catalog'" v-model:category="category"
+          :busy="locked || restoring || adding || (!!user && server.loading.value)"
+          :items="effectiveItems" :feedback="catalogFeedback" @add="addProduct" @cart="navigate('cart')" />
       </KeepAlive>
       <div v-if="view === 'home'" class="home-info" aria-label="Как устроен магазин">
         <div><span class="about-number">01</span><strong>Соберите корзину</strong><p class="muted">Добавляйте товары в гостевую корзину без входа.</p></div>
@@ -513,20 +515,14 @@ async function logout() {
           </aside>
         </div>
       </section>
-      <CheckoutView v-else-if="view === 'checkout' && user" v-model="address" v-model:payment-method="paymentMethod" :items="serverItems"
+      <CheckoutView v-else-if="view === 'checkout' && user" v-model="address" :items="serverItems"
         :busy="submitting" :error="error || server.error.value" :uncertain="uncertain" :can-replay="!!checkoutAttempt"
-        :online-available="onlineAvailable" :customer="user" @submit="submitOrder()" @replay="submitOrder(true)"
+        :online-available="onlineAvailable" :pickup-address="pickupAddress" :customer="user" @submit="submitOrder()" @replay="submitOrder(true)"
         @verify="verifyOrderState" @history="navigate('orders')" @cart="navigate('cart')" />
       <PaymentOrderView v-else-if="view === 'payment' && user" :key="paymentOrderId" :order-id="paymentOrderId"
         :initial-order="completedOrder" :initial-payment="initialPayment" @orders="navigate('orders')" @catalog="navigate('catalog')" />
-      <section v-else-if="view === 'confirmation' && completedOrder">
-        <h1 tabindex="-1">Заказ оформлен</h1>
-        <OrderDetails :order="completedOrder" />
-        <div class="actions"><button @click="navigate('orders')">Мои заказы</button>
-          <button class="secondary" @click="navigate('catalog')">В каталог</button></div>
-      </section>
       <OrdersView v-else-if="view === 'orders' && user" key="buyer-orders"
-        :review-order="uncertain && checkoutAttempt?.body.payment_method !== 'online'" @confirm-order="confirmOrderFromHistory" @payment="openPayment" />
+        @payment="openPayment" />
       <OrdersView v-else-if="view === 'admin' && user?.role === 'admin'" key="admin-orders" admin />
     </main>
     <footer class="shop-footer">

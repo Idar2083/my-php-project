@@ -28,6 +28,7 @@ final class PaymentCreationResource extends JsonResource
             'id' => $payment->id,
             'order_id' => $payment->order_id,
             'status' => $payment->status->value,
+            'test' => $payment->test,
             'manual_review_required' => $needsReview,
             'confirmation_url' => $canResume ? $payment->confirmation_url : null,
             'resume_url' => $canResume

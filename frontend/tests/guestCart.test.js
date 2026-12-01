@@ -79,3 +79,25 @@ it('offers only temporary storage when IndexedDB is unavailable', async () => {
   expect(localStorage.getItem(legacyKey)).toBeNull()
   expect((await tab()).count.value).toBe(0)
 })
+
+it('restores an over-limit snapshot for correction and blocks import until it is valid', async () => {
+  localStorage.setItem(legacyKey, JSON.stringify([{ product: pizza, quantity: 8 }, { product: other, quantity: 4 }]))
+  await tab()
+  const restored = await tab()
+  expect(restored.warning.value).toContain('превышен лимит')
+  await expect(restored.add(pizza)).rejects.toThrow('лимит')
+  await expect(restored.beginImport(10)).rejects.toThrow('лимит')
+  await restored.adjust(restored.items.value[0], -1)
+  await restored.adjust(restored.items.value[0], -1)
+  expect((await restored.beginImport(10)).items.map(item => item.quantity)).toEqual([6, 4])
+})
+
+it('supports snacks and desserts under the total cart limit', async () => {
+  const a = await tab()
+  const snack = { ...pizza, id: 3, category: 'snack' }
+  const dessert = { ...pizza, id: 4, category: 'dessert' }
+  await a.add(snack, 29)
+  await a.add(dessert)
+  await expect(a.add(dessert)).rejects.toThrow('лимит')
+  expect(a.count.value).toBe(30)
+})

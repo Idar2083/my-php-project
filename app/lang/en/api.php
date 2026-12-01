@@ -31,12 +31,13 @@ return [
     ],
 
     'order' => [
+        'checkout_key_conflict' => 'This checkout key is already associated with a different or unverifiable request.',
         'checkout_cart_changed' => 'The cart changed. Review it before placing the order.',
         'max_items' => 'An order cannot contain more than :max items.',
         'invalid_status' => 'Cannot update status of a :status order.',
         'payment_controls_status' => 'The requested status change conflicts with the order payment.',
         'payment_configuration' => 'Online payment is unavailable because the payment integration is not configured.',
-        'payment_provider_unavailable' => 'The payment provider did not return a conclusive result. Resume the same attempt.',
+        'payment_provider_unavailable' => 'YooKassa did not confirm the request outcome. Try continuing payment for this order later.',
         'payment_provider_rejected' => 'The payment provider rejected the request.',
         'payment_invalid_response' => 'The payment provider returned an invalid payment response.',
         'payment_in_progress' => 'This payment attempt is being submitted.',

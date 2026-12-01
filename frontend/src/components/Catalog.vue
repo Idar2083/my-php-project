@@ -1,14 +1,15 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { limitMessage, remainingQuantity } from '../cartLimits.js'
 import { fetchProducts } from '../api/products.js'
 import { formatAmount } from '../presentation.js'
 import ProductPhoto from './ProductPhoto.vue'
 import QuantityStepper from './QuantityStepper.vue'
 import RequestError from './RequestError.vue'
 
-const props = defineProps({ busy: Boolean, items: Array, feedback: Object, featured: { type: Boolean, default: false } })
+const props = defineProps({ busy: Boolean, items: Array, feedback: Object })
 const category = defineModel('category', { type: String, default: 'all' })
-const emit = defineEmits(['add', 'cart', 'browse'])
+const emit = defineEmits(['add', 'cart'])
 const quantities = reactive({})
 const categories = { pizza: 'Пицца', drink: 'Напитки', snack: 'Закуски', dessert: 'Десерты' }
 const filters = { all: 'Всё меню', pizza: 'Пицца', drink: 'Напитки', snack: 'Закуски', dessert: 'Десерты' }
@@ -35,7 +36,6 @@ const filteredProducts = computed(() => {
 })
 const pageCount = computed(() => Math.max(1, Math.ceil(filteredProducts.value.length / (meta.value?.per_page || 30))))
 const displayed = computed(() => {
-  if (props.featured) return products.value.slice(0, 4)
   const perPage = meta.value?.per_page || 30
   const start = (requestedPage.value - 1) * perPage
   return filteredProducts.value.slice(start, start + perPage)
@@ -43,11 +43,14 @@ const displayed = computed(() => {
 const visibleStatus = computed(() => {
   if (status.value === 'loading') return 'loading'
   if (status.value === 'error') return 'error'
-  if (props.featured) return products.value.length ? 'success' : 'empty'
   return filteredProducts.value.length ? 'success' : 'empty'
 })
 
-function add(product) { emit('add', product, quantities[product.id] || 1) }
+function available(product) { return remainingQuantity(props.items, product) }
+function selectedQuantity(product) { return Math.max(1, Math.min(quantities[product.id] ?? 1, available(product))) }
+function add(product, quantity = selectedQuantity(product)) {
+  if (quantity <= available(product)) emit('add', product, quantity)
+}
 function measurement(product) {
   if (product.category.trim().toLowerCase() === 'drink') {
     return product.volume_ml ? `Объём: ${product.volume_ml} мл` : ''
@@ -94,39 +97,15 @@ async function loadAllPages() {
   }
 }
 
-async function loadFeatured() {
-  controller?.abort()
-  clearTimeout(timer)
-  const request = new AbortController()
-  controller = request
-  status.value = 'loading'
-  timer = setTimeout(() => request.abort(), 10000)
-  try {
-    const result = await fetchProducts(1, request.signal)
-    if (controller !== request || request.signal.aborted) return
-    products.value = result.products
-    meta.value = result.meta
-    allPagesLoaded.value = result.meta.last_page <= 1
-    status.value = result.products.length ? 'success' : 'empty'
-  } catch {
-    if (controller === request) status.value = 'error'
-  } finally {
-    if (controller === request) clearTimeout(timer)
-  }
-}
-
 function retryLoad() {
-  return props.featured && !allPagesLoaded.value ? loadFeatured() : loadAllPages()
+  return loadAllPages()
 }
 
-watch(() => props.featured, featured => {
-  if (!featured && !allPagesLoaded.value) void loadAllPages()
-})
 watch([category, searchQuery, sortOrder], () => { requestedPage.value = 1 })
 watch(filteredProducts, () => {
   if (requestedPage.value > pageCount.value) requestedPage.value = pageCount.value
 })
-onMounted(() => { void (props.featured ? loadFeatured() : loadAllPages()) })
+onMounted(() => { void loadAllPages() })
 onUnmounted(() => {
   controller?.abort()
   controller = null
@@ -135,12 +114,8 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section id="store-menu" class="menu-section" :class="{ featured }" :aria-busy="visibleStatus === 'loading'">
-    <header v-if="featured" class="section-heading">
-      <div><p class="eyebrow">Из меню</p><h2>Выбор из меню</h2></div>
-      <button class="text-button" @click="$emit('browse', 'all')">Смотреть всё меню <span aria-hidden="true">↗</span></button>
-    </header>
-    <header v-else class="section-heading catalog-heading"><div><p class="eyebrow">Pizza &amp; Drinks</p><h1 tabindex="-1">Каталог</h1></div>
+  <section id="store-menu" class="menu-section" :aria-busy="visibleStatus === 'loading'">
+    <header class="section-heading catalog-heading"><div><p class="eyebrow">Pizza &amp; Drinks</p><h1 tabindex="-1">Каталог</h1></div>
       <p v-if="meta" class="count">{{ meta.total }} товаров в меню</p></header>
 
     <section v-if="visibleStatus === 'loading' && !products.length" class="state" role="status">
@@ -152,12 +127,12 @@ onUnmounted(() => {
       <button @click="retryLoad">Повторить загрузку</button>
     </section>
 
-    <div v-if="visibleStatus !== 'loading' && visibleStatus !== 'error' && !featured" class="catalog-tools panel">
+    <div v-if="visibleStatus !== 'loading' && visibleStatus !== 'error'" class="catalog-tools panel">
       <label class="search-field">Поиск по меню<input v-model="searchQuery" type="search" name="product-search" placeholder="Название или описание"></label>
       <label>Сортировка<select v-model="sortOrder" name="product-sort"><option value="default">По умолчанию</option><option value="price-asc">Сначала дешевле</option><option value="price-desc">Сначала дороже</option></select></label>
     </div>
 
-    <div v-if="status === 'success' && products.length && !featured" class="menu-layout">
+    <div v-if="status === 'success' && products.length" class="menu-layout">
       <aside class="category-panel">
         <h2>Категории</h2>
         <div class="category-options" role="group" aria-label="Категории">
@@ -180,10 +155,11 @@ onUnmounted(() => {
                 <div class="product-purchase">
                   <p class="price">{{ formatAmount(product.price) }}</p>
                   <p v-if="measurement(product)" class="muted">{{ measurement(product) }}</p>
-                  <QuantityStepper :name="product.name" :quantity="quantities[product.id] || 1" :disabled="busy"
-                    @adjust="quantities[product.id] = (quantities[product.id] || 1) + $event" />
+                  <QuantityStepper :name="product.name" :quantity="selectedQuantity(product)" :disabled="busy" :max="available(product)"
+                    @adjust="quantities[product.id] = selectedQuantity(product) + $event" />
                   <button class="product-add" :class="{ 'is-added': feedback?.id === product.id && feedback.added }"
-                    :aria-busy="feedback?.id === product.id && feedback.pending" :disabled="busy" @click="add(product)">{{ feedback?.id === product.id && feedback.pending ? 'Добавляем…' : 'В корзину' }}</button>
+                    :aria-busy="feedback?.id === product.id && feedback.pending" :disabled="busy || !available(product)" @click="add(product)">{{ feedback?.id === product.id && feedback.pending ? 'Добавляем…' : 'В корзину' }}</button>
+                  <p v-if="!available(product)" class="muted">{{ limitMessage }}</p>
                   <p v-if="items?.some(item => item.product.id === product.id)" class="muted">В корзине: {{ items.find(item => item.product.id === product.id).quantity }}</p>
                   <template v-if="feedback?.id === product.id"><RequestError :error="feedback.error" />
                     <p v-if="feedback.added" class="added" role="status">Товар добавлен.</p>
@@ -202,18 +178,6 @@ onUnmounted(() => {
       </section>
     </div>
 
-    <ul v-if="featured && displayed.length" class="products featured-products">
-      <li v-for="product in displayed" :key="product.id" :data-product-id="product.id">
-        <article><ProductPhoto :product="product" /><div class="product-body">
-          <p v-if="categories[product.category.trim().toLowerCase()]" class="category">{{ categories[product.category.trim().toLowerCase()] }}</p>
-          <h2>{{ product.name }}</h2><p v-if="product.description" class="description">{{ product.description }}</p>
-          <div class="product-purchase"><p class="price">{{ formatAmount(product.price) }}</p>
-            <button class="product-add" :class="{ 'is-added': feedback?.id === product.id && feedback.added }" :disabled="busy" @click="add(product)">В корзину</button>
-            <p v-if="feedback?.id === product.id && feedback.added" class="added" role="status">Товар добавлен.</p>
-          </div>
-        </div></article>
-      </li>
-    </ul>
     <section v-if="visibleStatus === 'empty'" class="state" role="status"><h2>Товаров пока нет</h2><p>Загляните позже — каталог будет пополняться.</p></section>
   </section>
 </template>

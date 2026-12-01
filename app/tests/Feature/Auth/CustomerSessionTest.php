@@ -13,6 +13,12 @@ final class CustomerSessionTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_guest_checkout_returns_json_without_an_accept_header(): void
+    {
+        $this->get('/api/orders/checkout-options')->assertUnauthorized()
+            ->assertExactJson(['message' => __('api.authorization.unauthenticated')]);
+    }
+
     public function test_expired_signed_jwt_cannot_access_private_data_or_expose_debug_details(): void
     {
         config(['app.debug' => true]);

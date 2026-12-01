@@ -11,7 +11,7 @@ vi.mock('../src/paymentNavigation.js', () => ({
 }))
 
 let wrapper
-const order = { id: 9, status: 'created', total_price: '25.00', items: [{ id: 2, product_name: product.name, price: '25.00', quantity: 1 }] }
+const order = { id: 9, status: 'created', payment_method: 'online', total_price: '25.00', items: [{ id: 2, product_name: product.name, price: '25.00', quantity: 1 }] }
 const payment = {
   id: 4, order_id: 9, status: 'pending', confirmation_url: 'https://yoomoney.ru/confirmation',
   resume_url: '/api/orders/9/payments/4',
@@ -44,7 +44,7 @@ async function startOnlineCheckout() {
   await wrapper.get('.cart-link').trigger('click')
   await flushPromises()
   await click('Оформить заказ')
-  await wrapper.get('[name=payment_method]').setValue('online')
+  expect(wrapper.find('[name=payment_method]').exists()).toBe(false)
   for (const field of ['region', 'city', 'street', 'house', 'postal_code']) {
     await wrapper.get(`[name=${field}]`).setValue('Value')
   }
@@ -74,6 +74,29 @@ it('creates the online order once and navigates to the provider without showing 
   expect(sessionStorage.getItem('pizza.checkout.1')).toBeNull()
 })
 
+it('blocks checkout when online payment is unavailable', async () => {
+  const fetch = mountShop(url => url === '/api/orders/checkout-options'
+    ? reply({ online_payment_available: false })
+    : undefined)
+  await startOnlineCheckout()
+  expect(wrapper.text()).toContain('Онлайн-оплата временно недоступна')
+  expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeDefined()
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(fetch.mock.calls.filter(([url]) => url === '/api/orders')).toHaveLength(0)
+})
+
+it('does not accept a checkout response without a payment attempt', async () => {
+  mountShop(url => url === '/api/orders' ? reply({ data: order }, 201) : undefined)
+  await startOnlineCheckout()
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.text()).toContain('Не удалось подтвердить')
+  expect(wrapper.text()).not.toContain('Оплата подтверждена.')
+  expect(redirectToPayment).not.toHaveBeenCalled()
+  expect(sessionStorage.getItem('pizza.checkout.1')).not.toBeNull()
+})
+
 it.each([0, 503])('resumes the same checkout after failure %s, reload and an emptied cart', async status => {
   const seen = new Map()
   const attempts = []
@@ -92,7 +115,7 @@ it.each([0, 503])('resumes the same checkout after failure %s, reload and an emp
   await startOnlineCheckout()
   await wrapper.get('form').trigger('submit')
   await flushPromises()
-  expect(wrapper.text()).toContain('Не удалось подтвердить')
+  expect(wrapper.text()).toContain(status === 503 ? 'Онлайн-оплата временно недоступна' : 'Не удалось подтвердить')
   expect(redirectToPayment).not.toHaveBeenCalled()
   wrapper.unmount()
 
@@ -107,7 +130,7 @@ it.each([0, 503])('resumes the same checkout after failure %s, reload and an emp
   expect(redirectToPayment).toHaveBeenCalledWith(payment.confirmation_url)
 })
 
-it('reads the order on return and only confirms payment after an explicit backend refresh', async () => {
+it('reads the current order status on return without an extra status button', async () => {
   window.history.replaceState(null, '', '/orders?payment_order=9&status=succeeded')
   let paid = false
   const fetch = mountShop(url => url === '/api/orders/9' ? reply({
@@ -117,12 +140,11 @@ it('reads the order on return and only confirms payment after an explicit backen
   await flushPromises()
   expect(wrapper.text()).toContain('Оплата пока не подтверждена.')
   expect(wrapper.text()).not.toContain('Оплата подтверждена.')
+  expect(wrapper.text()).not.toContain('Проверить статус')
   expect(fetch.mock.calls.filter(([url]) => url === '/api/orders/9')).toHaveLength(1)
   expect(redirectToPayment).not.toHaveBeenCalled()
   paid = true
-  await click('Проверить статус')
-  expect(wrapper.text()).toContain('Оплата подтверждена.')
-  expect(fetch.mock.calls.filter(([url]) => url === '/api/orders/9')).toHaveLength(2)
+  expect(wrapper.text()).toContain('Оплата пока не подтверждена.')
 })
 
 it('shows the confirmed order despite a provider error and resumes without creating a new checkout', async () => {
@@ -136,6 +158,8 @@ it('shows the confirmed order despite a provider error and resumes without creat
   await wrapper.get('form').trigger('submit')
   await flushPromises()
   expect(wrapper.text()).toContain('Сервис оплаты временно недоступен.')
+  expect(wrapper.text()).not.toContain('Оплата подтверждена.')
+  expect(redirectToPayment).not.toHaveBeenCalled()
   expect(sessionStorage.getItem('pizza.checkout.1')).toBeNull()
   await click('Продолжить оплату')
   expect(fetch.mock.calls.filter(([url]) => url === '/api/orders')).toHaveLength(1)
@@ -153,8 +177,8 @@ it('shows pending reconciliation without offering to submit another payment', as
   expect(wrapper.text()).toContain('Платёж ожидает сверки.')
   expect(wrapper.text()).not.toContain('Продолжить оплату')
   expect(wrapper.text()).not.toContain('Оплатить заново')
-  await click('Проверить статус')
-  expect(request.mock.calls).toEqual([['/orders/9'], ['/orders/9']])
+  expect(wrapper.text()).not.toContain('Проверить статус')
+  expect(request.mock.calls).toEqual([['/orders/9']])
   expect(redirectToPayment).not.toHaveBeenCalled()
 })
 
@@ -202,7 +226,7 @@ it('asks for login on a return with an expired session and opens the owned order
   expect(fetch.mock.calls.filter(([url]) => url === '/api/orders/9')).toHaveLength(1)
 })
 
-it('leaves an unavailable order unconfirmed and lets the buyer retry its status', async () => {
+it('leaves an unavailable order unconfirmed and offers order history navigation', async () => {
   window.history.replaceState(null, '', '/orders?payment_order=9')
   let available = false
   mountShop(url => url === '/api/orders/9'
@@ -211,9 +235,9 @@ it('leaves an unavailable order unconfirmed and lets the buyer retry its status'
   await flushPromises()
   expect(wrapper.get('[role=alert]').text()).toContain('Сервис недоступен')
   expect(wrapper.text()).not.toContain('Оплата подтверждена.')
-  available = true
-  await click('Проверить статус')
-  expect(wrapper.text()).toContain('Оплата пока не подтверждена.')
+  expect(wrapper.text()).not.toContain('Проверить статус')
+  expect(wrapper.text()).toContain('Мои заказы')
+  expect(available).toBe(false)
 })
 
 it('shows a confirmed payment separately from order cancellation and offers no new payment', () => {
@@ -222,12 +246,13 @@ it('shows a confirmed payment separately from order cancellation and offers no n
     props: {
       orderId: 9,
       initialOrder: { ...order, status: 'cancelled' },
-      initialPayment: { ...payment, status: 'succeeded' },
+      initialPayment: { ...payment, status: 'succeeded', test: true },
     },
     global: { provide: { api: { request } } },
   })
 
   expect(wrapper.text()).toContain('Оплата подтверждена.')
+  expect(wrapper.text()).toContain('Онлайн-оплата через YooKassa (тестовая)')
   expect(wrapper.text()).toContain('Заказ отменён.')
   expect(wrapper.text()).not.toMatch(/Ожидаем подтверждения|возврат|Оплатить заново|Продолжить оплату/i)
   expect(request).not.toHaveBeenCalled()

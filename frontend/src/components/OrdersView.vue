@@ -4,8 +4,8 @@ import { resource } from '../api/client.js'
 import OrderDetails from './OrderDetails.vue'
 import RequestError from './RequestError.vue'
 import { formatAmount, orderStatuses as statuses } from '../presentation.js'
-const props = defineProps({ admin: Boolean, reviewOrder: Boolean })
-defineEmits(['confirm-order', 'payment'])
+const props = defineProps({ admin: Boolean })
+defineEmits(['payment'])
 const api = inject('api')
 const orders = ref(null)
 const meta = ref(null)
@@ -101,10 +101,6 @@ onMounted(() => load())
   <section :aria-busy="busy">
     <h1 tabindex="-1">{{ admin ? 'Заказы магазина' : 'Мои заказы' }}</h1>
     <p v-if="admin" class="muted">Статус онлайн-оплаты подтверждает платёжный сервис.</p>
-    <p v-if="reviewOrder" class="notice warning">
-      Результат отправки неизвестен. Откройте заказ и сравните его состав, адрес и время с вашей отправкой.
-      Если заказ не найден, обратитесь в магазин перед повторной отправкой.
-    </p>
     <RequestError :error="listError" />
     <RequestError :error="statusError" />
     <RequestError :error="detailError" />
@@ -122,10 +118,8 @@ onMounted(() => load())
       <button :disabled="busy || page <= 1" @click="load(page - 1)">Назад</button><span>{{ page }} из {{ meta.last_page }}</span><button :disabled="busy || page >= meta.last_page" @click="load(page + 1)">Далее</button>
     </nav>
     <div v-if="detail" ref="detailHeading">
-    <OrderDetails :order="detail">
+    <OrderDetails :order="detail" :payment="payment">
       <button v-if="!admin && payment && !detailError" :disabled="busy" @click="$emit('payment', detail.id)">Статус оплаты</button>
-      <button v-if="reviewOrder && !detailError" :disabled="busy"
-        @click="$emit('confirm-order', detail)">Подтвердить заказ из этой отправки</button>
       <form v-if="admin && !detailError && detail.allowed_statuses?.length" @submit.prevent="updateStatus">
         <label>Новый статус<select v-model="selectedStatus" name="status" :disabled="busy"><option v-for="status in detail.allowed_statuses" :key="status" :value="status">{{ statuses[status] || status }}</option></select></label>
         <p v-if="['completed', 'cancelled'].includes(selectedStatus)" class="muted">

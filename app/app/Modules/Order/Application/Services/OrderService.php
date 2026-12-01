@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Modules\Order\Application\Services;
 
 use App\Modules\Auth\Domain\Models\User;
+use App\Modules\Cart\Application\Services\CartService;
 use App\Modules\Cart\Domain\Models\Cart;
 use App\Modules\Cart\Domain\Models\CartItem;
 use App\Modules\Order\Domain\Enums\OrderStatus;
@@ -41,17 +42,8 @@ class OrderService
                 throw ValidationException::withMessages(['cart' => [__('api.order.checkout_cart_reserved')]]);
             }
 
-            $totalItems = (int) $cart->items->sum('quantity');
-
-            if ($totalItems > Cart::MAX_ITEMS) {
-                throw ValidationException::withMessages([
-                    'cart' => [
-                        __('api.order.max_items', [
-                            'max' => Cart::MAX_ITEMS,
-                        ]),
-                    ],
-                ]);
-            }
+            $cart->items->load(['product' => static fn ($query) => $query->sharedLock()]);
+            CartService::validateQuantities($cart->items, checkout: true);
 
             if ($expectedCart !== null) {
                 $signature = $cart->items->sortBy('id')->values()->map(static fn (CartItem $item): array => [

@@ -38,6 +38,7 @@ final class ProductImageTest extends TestCase
     public function test_admin_can_upload_a_private_image_and_resource_returns_application_url(): void
     {
         Storage::fake('s3');
+        config(['app.url' => 'https://shop.example.test:8443']);
 
         $response = $this->withAdmin()->post('/api/products', [
             ...$this->validProductData(),
@@ -50,10 +51,10 @@ final class ProductImageTest extends TestCase
         $product = Product::findOrFail($productId);
         $this->assertMatchesRegularExpression('#\Aproduct-images/[0-9a-f-]+\.png\z#', $product->image_path);
         Storage::disk('s3')->assertExists($product->image_path);
-        $imageUrl = route('products.image', [
+        $imageUrl = rtrim((string) config('app.url'), '/') . route('products.image', [
             'product' => $productId,
             'version' => substr(hash('sha256', $product->image_path), 0, 16),
-        ]);
+        ], absolute: false);
         $response->assertJsonPath('data.image_url', $imageUrl);
 
         $this->get($imageUrl)

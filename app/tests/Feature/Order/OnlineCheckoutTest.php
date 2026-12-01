@@ -98,6 +98,8 @@ final class OnlineCheckoutTest extends TestCase
         });
 
         $result = $this->checkout()->assertCreated()
+            ->assertJsonPath('data.status', 'created')
+            ->assertJsonPath('data.paid_at', null)
             ->assertJsonPath('payment.status', 'pending')
             ->assertJsonPath('payment.confirmation_url', null)
             ->assertJsonPath('payment.error.code', 'api.order.payment_provider_unavailable');
@@ -334,7 +336,7 @@ final class OnlineCheckoutTest extends TestCase
         config(['yookassa.' . $setting => $value]);
 
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertExactJson(['online_payment_available' => false]);
+            ->assertJsonPath('online_payment_available', false);
         $this->checkout()->assertServiceUnavailable();
         $this->assertDatabaseCount('orders', 0);
         $this->assertDatabaseCount('payments', 0);
@@ -344,6 +346,7 @@ final class OnlineCheckoutTest extends TestCase
 
     public static function invalidConfiguration(): iterable
     {
+        yield 'disabled provider' => ['mode', 'disabled'];
         yield 'missing credentials' => ['shop_id', ''];
         yield 'live key' => ['secret_key', 'live_fixture'];
         yield 'cross-origin return' => ['return_url', 'https://other.example/orders'];
@@ -362,11 +365,12 @@ final class OnlineCheckoutTest extends TestCase
         Http::fake();
 
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertExactJson(['online_payment_available' => false]);
+            ->assertJsonPath('online_payment_available', false);
         $this->checkout(['payment_method' => 'online'])->assertServiceUnavailable();
         $this->assertDatabaseCount('cart_items', 1);
         $this->assertDatabaseCount('payments', 0);
-        $this->checkout()->assertCreated()->assertJsonMissingPath('payment');
+        $this->checkout()->assertServiceUnavailable();
+        $this->assertDatabaseCount('orders', 0);
         Http::assertNothingSent();
     }
 
@@ -389,13 +393,13 @@ final class OnlineCheckoutTest extends TestCase
         $this->app->instance('env', 'local');
         config(['yookassa.isolated_test_environment' => false]);
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertExactJson(['online_payment_available' => false]);
+            ->assertJsonPath('online_payment_available', false);
 
         $marker = (string) Str::uuid();
         $this->markConnectedTestDatabase($marker);
         config(['yookassa.isolated_test_environment' => true, 'yookassa.test_database_marker' => $marker]);
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertExactJson(['online_payment_available' => true]);
+            ->assertJsonPath('online_payment_available', true);
         Http::fake([self::PROVIDER_URL => static fn (Request $request) => self::creationResponse(
             $request,
             self::providerPayment(['status' => 'succeeded', 'paid' => true]),
@@ -414,10 +418,10 @@ final class OnlineCheckoutTest extends TestCase
         Http::fake();
 
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertExactJson(['online_payment_available' => false]);
+            ->assertJsonPath('online_payment_available', false);
         $this->checkout(['payment_method' => 'online'])->assertServiceUnavailable();
         $this->assertDatabaseCount('payments', 0);
-        $this->checkout(['payment_method' => 'manual'])->assertCreated()->assertJsonMissingPath('payment');
+        $this->checkout(['payment_method' => 'manual'])->assertUnprocessable()->assertJsonValidationErrors('payment_method');
         Http::assertNothingSent();
     }
 
@@ -438,19 +442,19 @@ final class OnlineCheckoutTest extends TestCase
         $this->markConnectedTestDatabase($marker);
         config(['yookassa.isolated_test_environment' => true, 'yookassa.test_database_marker' => $marker]);
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertExactJson(['online_payment_available' => true]);
+            ->assertJsonPath('online_payment_available', true);
 
         $this->markConnectedTestDatabase(null);
         config(['database.connections.' . DB::getDefaultConnection() . '.database' => 'approved-looking-name']);
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertExactJson(['online_payment_available' => false]);
+            ->assertJsonPath('online_payment_available', false);
 
         $this->markConnectedTestDatabase($marker);
         $default = DB::getDefaultConnection();
         try {
             config(['database.default' => 'sqlite']);
             $this->getJson('/api/orders/checkout-options')->assertOk()
-                ->assertExactJson(['online_payment_available' => false]);
+                ->assertJsonPath('online_payment_available', false);
         } finally {
             config(['database.default' => $default]);
         }
@@ -506,19 +510,16 @@ final class OnlineCheckoutTest extends TestCase
         Http::assertSentCount(1);
     }
 
-    public function test_manual_checkout_and_idempotent_replay_when_online_is_enabled(): void
+    public function test_checkout_rejects_manual_and_other_offline_methods_even_with_a_key(): void
     {
         Http::fake();
-        $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertExactJson(['online_payment_available' => true]);
-        $first = $this->checkout(['payment_method' => 'manual'])->assertCreated()
-            ->assertJsonMissingPath('payment');
-        $this->assertDatabaseCount('cart_items', 0);
-        $this->fillCart();
 
-        $this->checkout(['payment_method' => 'online'])->assertOk()
-            ->assertJsonPath('data.id', $first->json('data.id'))->assertJsonMissingPath('payment');
-        $this->assertDatabaseCount('orders', 1);
+        foreach (['manual', 'cash', 'card_on_delivery'] as $method) {
+            $this->checkout(['payment_method' => $method])
+                ->assertUnprocessable()->assertJsonValidationErrors('payment_method');
+        }
+
+        $this->assertDatabaseCount('orders', 0);
         $this->assertDatabaseCount('payments', 0);
         $this->assertDatabaseCount('cart_items', 1);
         Http::assertNothingSent();
@@ -561,17 +562,16 @@ final class OnlineCheckoutTest extends TestCase
     public function test_admin_can_mark_manual_order_paid_but_cannot_mark_online_order_paid_without_attempt(): void
     {
         Http::fake();
-        config(['yookassa.mode' => 'disabled']);
-        $manual = $this->postJson('/api/orders', self::ADDRESS)->assertCreated()->assertJsonMissingPath('payment');
-        $this->fillCart();
-        $online = $this->postJson('/api/orders', self::ADDRESS)->assertCreated();
-
-        $secondOrder = Order::query()->findOrFail($online->json('data.id'));
+        $historicalOrder = Order::query()->create(['user_id' => $this->buyer->id, 'total_price' => '44.50'] + self::ADDRESS);
+        $secondOrder = Order::query()->create(['user_id' => $this->buyer->id, 'total_price' => '44.50'] + self::ADDRESS);
         $secondOrder->requires_online_payment = true;
         $secondOrder->save();
 
+        $this->getJson('/api/orders/' . $historicalOrder->id)->assertOk()
+            ->assertJsonPath('data.payment_method', 'manual')->assertJsonMissingPath('payment');
+
         $this->asApiUser(User::factory()->admin()->create());
-        $this->putJson('/api/orders/' . $manual->json('data.id') . '/status', ['status' => 'paid'])
+        $this->putJson('/api/orders/' . $historicalOrder->id . '/status', ['status' => 'paid'])
             ->assertOk()->assertJsonPath('data.status', 'paid');
         $this->putJson('/api/orders/' . $secondOrder->id . '/status', ['status' => 'paid'])->assertConflict();
         $this->assertDatabaseCount('payments', 0);
@@ -622,7 +622,7 @@ final class OnlineCheckoutTest extends TestCase
 
     private function checkout(array $extra = []): TestResponse
     {
-        return $this->postJson('/api/orders', self::ADDRESS + $extra, ['Idempotency-Key' => $this->checkoutKey]);
+        return $this->postJson('/api/orders', array_replace(self::ADDRESS, $extra), ['Idempotency-Key' => $this->checkoutKey]);
     }
 
     private static function creationResponse(Request $request, array|string $body, int $status = 200): \GuzzleHttp\Promise\PromiseInterface

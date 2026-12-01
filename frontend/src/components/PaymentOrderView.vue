@@ -17,8 +17,7 @@ const payment = ref(props.initialPayment ?? null)
 const error = ref(null)
 const busy = ref(false)
 const current = computed(() => payment.value?.order_id === order.value?.id ? payment.value : null)
-const paid = computed(() => order.value?.status === 'paid' ||
-  current.value?.status === 'succeeded')
+const paid = computed(() => current.value?.status === 'succeeded')
 const paymentPath = computed(() => {
   if (!current.value || current.value.manual_review_required || paid.value || order.value.status !== 'created') return null
   const { id, status, resume_url, retry_url } = current.value
@@ -43,9 +42,6 @@ async function run(operation) {
   catch (failure) { error.value = failure }
   finally { busy.value = false }
 }
-function refresh() {
-  return run(readOrder)
-}
 function pay() {
   const path = paymentPath.value
   if (!path) return
@@ -58,7 +54,7 @@ function pay() {
     if (result.error?.message) error.value = new Error(result.error.message)
   })
 }
-onMounted(() => { if (!order.value) void refresh() })
+onMounted(() => { if (!order.value) void run(readOrder) })
 </script>
 
 <template>
@@ -66,17 +62,11 @@ onMounted(() => { if (!order.value) void refresh() })
     <h1 tabindex="-1">Оплата заказа</h1>
     <p v-if="busy" role="status">Проверяем состояние оплаты…</p>
     <RequestError :error="error" />
-    <OrderDetails v-if="order" :order="order">
-      <p v-if="paid" class="notice" role="status">Оплата подтверждена.</p>
-      <p v-else-if="current?.status === 'canceled'" class="notice error" role="status">Платёж отменён.</p>
-      <p v-else-if="current?.status === 'pending' && current.manual_review_required" class="notice warning" role="status">Платёж ожидает сверки. Проверьте статус позже.</p>
-      <p v-else-if="current?.status === 'pending'" class="notice warning" role="status">Оплата пока не подтверждена. Если вы уже оплатили заказ, проверьте статус позже.</p>
-      <p v-else-if="current" role="status">Ожидаем подтверждения оплаты заказа.</p>
+    <OrderDetails v-if="order" :order="order" :payment="current">
       <p v-if="paid && order.status === 'cancelled'">Заказ отменён.</p>
       <p v-if="current?.error?.message" class="notice warning">{{ current.error.message }}</p>
     </OrderDetails>
     <div class="actions">
-      <button type="button" :disabled="busy" @click="refresh">Проверить статус</button>
       <button v-if="paymentPath" type="button" :disabled="busy" @click="pay">
         {{ current.status === 'canceled' ? 'Оплатить заново' : 'Продолжить оплату' }}
       </button>

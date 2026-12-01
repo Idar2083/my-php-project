@@ -9,11 +9,13 @@ use App\Modules\Catalog\Domain\Models\Product;
 use Database\Seeders\CatalogSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
+use Tests\Support\FakesYooKassaCheckout;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
 
 final class CatalogSeederTest extends TestCase
 {
+    use FakesYooKassaCheckout;
     use RefreshDatabase;
 
     public function test_seed_is_idempotent_and_catalog_values_are_available_through_api_cart_and_order(): void
@@ -126,6 +128,7 @@ final class CatalogSeederTest extends TestCase
 
     private function assertCatalogFlowsThroughCartAndOrder(): void
     {
+        $this->fakeYooKassaCheckout();
         $user = User::factory()->create();
         $this->withHeader('Authorization', 'Bearer ' . JWTAuth::fromUser($user));
 

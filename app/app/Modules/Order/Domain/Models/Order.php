@@ -20,13 +20,14 @@ use Illuminate\Support\Carbon;
  * @property string $currency
  * @property string $total_price
  * @property string $delivery_method
- * @property string $region
- * @property string $city
- * @property string $street
- * @property string $house
+ * @property string|null $region
+ * @property string|null $city
+ * @property string|null $street
+ * @property string|null $house
  * @property string|null $entrance
  * @property string|null $apartment
  * @property string|null $postal_code
+ * @property string|null $checkout_fingerprint
  * @property Carbon|null $paid_at
  * @property bool $requires_online_payment
  * @property string|null $checkout_key

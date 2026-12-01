@@ -11,6 +11,7 @@ use App\Shared\Application\Exceptions\TranslatableException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Uri;
 
 /** @phpstan-type PaymentSnapshot array{id: string, status: ?PaymentStatus, amount: string, currency: string, test: bool, confirmation_url: ?string, order_id: ?string, payment_id: ?string, attempt_id: ?string, merchant_fingerprint: string} */
@@ -199,6 +200,10 @@ final class YooKassaClient
     /** @param array{shop: string, secret: string, endpoint: string, timeout: int, connect_timeout: int} $settings */
     private function request(array $settings, ?Payment $payment = null, ?string $readUrl = null, ?int $timeout = null): Response
     {
+        $context = [
+            'operation' => $payment !== null ? 'create_payment' : (str_contains((string) $readUrl, '?') ? 'list_payments' : 'get_payment'),
+            'payment_id' => $payment?->id,
+        ];
         $totalTimeout = min($settings['timeout'], $timeout ?? $settings['timeout']);
         $request = Http::withBasicAuth($settings['shop'], $settings['secret'])
             ->acceptJson()
@@ -212,11 +217,27 @@ final class YooKassaClient
                     ->withBody((string) $payment->creation_body, 'application/json')
                     ->post($settings['endpoint'])
                 : $request->get((string) $readUrl);
-        } catch (ConnectionException) {
+        } catch (ConnectionException $exception) {
+            preg_match('/\bcURL error (\d{1,3})\b/i', $exception->getMessage(), $matches);
+            Log::warning('YooKassa transport failure.', $context + [
+                'transport_error' => 'connection',
+                'curl_code' => isset($matches[1]) ? (int) $matches[1] : null,
+            ]);
+
             throw new TranslatableException('api.order.payment_provider_unavailable', statusCode: 503);
         }
 
         if (!$response->successful() && !(!$payment instanceof Payment && $response->notFound())) {
+            $providerCode = $response->json('code');
+            Log::warning('YooKassa HTTP failure.', $context + [
+                'http_status' => $response->status(),
+                'provider_code' => match ($providerCode) {
+                    'invalid_request', 'invalid_credentials', 'forbidden', 'not_found',
+                    'too_many_requests', 'internal_server_error' => $providerCode,
+                    default => null,
+                },
+            ]);
+
             throw $response->clientError() && $response->status() !== 429
                 ? new TranslatableException('api.order.payment_provider_rejected', statusCode: 502)
                 : new TranslatableException('api.order.payment_provider_unavailable', statusCode: 503);

@@ -28,10 +28,10 @@ class ProductResource extends JsonResource
             'volume_ml' => $this->volume_ml,
             'image_url' => $this->image_path === null
                 ? null
-                : route('products.image', [
+                : rtrim((string) config('app.url'), '/') . route('products.image', [
                     'product' => $this->id,
                     'version' => substr(hash('sha256', $this->image_path), 0, 16),
-                ]),
+                ], absolute: false),
         ];
     }
 }

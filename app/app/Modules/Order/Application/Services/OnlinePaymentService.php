@@ -10,7 +10,6 @@ use App\Modules\Order\Domain\Enums\PaymentStatus;
 use App\Modules\Order\Domain\Models\DTO\AddressDto;
 use App\Modules\Order\Domain\Models\Order;
 use App\Modules\Order\Domain\Models\Payment;
-use App\Modules\Order\Domain\TestPaymentEnvironment;
 use App\Modules\Order\Infrastructure\Payments\YooKassaClient;
 use App\Shared\Application\Exceptions\TranslatableException;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -40,20 +39,12 @@ final class OnlinePaymentService
         }
     }
 
-    /** @return array{Order, ?Payment} */
-    public function checkout(User $user, AddressDto $address, ?string $checkoutKey, ?string $paymentMethod = null, ?string $expectedCart = null): array
+    /** @return array{Order, Payment} */
+    public function checkout(User $user, AddressDto $address, string $checkoutKey, ?string $paymentMethod = null, ?string $expectedCart = null): array
     {
-        $online = $paymentMethod === 'online' || ($paymentMethod === null && TestPaymentEnvironment::allowsTestPayments() && config('yookassa.mode') !== 'disabled');
+        $fingerprint = hash('sha256', json_encode([$address, $paymentMethod, $expectedCart], JSON_THROW_ON_ERROR));
 
-        if ($checkoutKey === null) {
-            if ($online) {
-                throw new \InvalidArgumentException('Online checkout requires an idempotency key.');
-            }
-
-            return [$this->orders->create($user, $address, $expectedCart), null];
-        }
-
-        return DB::transaction(function () use ($user, $address, $checkoutKey, $online, $expectedCart): array {
+        return DB::transaction(function () use ($user, $address, $checkoutKey, $expectedCart, $fingerprint): array {
             User::query()->lock('FOR NO KEY UPDATE')->findOrFail($user->id);
             $order = Order::query()
                 ->where('user_id', $user->id)
@@ -61,21 +52,20 @@ final class OnlinePaymentService
                 ->first();
 
             if ($order !== null) {
-                return [$order, $order->requires_online_payment ? $order->payments()->latest('id')->firstOrFail() : null];
+                if (!$order->requires_online_payment || $order->checkout_fingerprint !== $fingerprint) {
+                    throw new TranslatableException('api.order.checkout_key_conflict');
+                }
+
+                return [$order, $order->payments()->latest('id')->firstOrFail()];
             }
 
-            if ($online) {
-                $this->provider->assertConfigured();
-            }
+            $this->provider->assertConfigured();
 
-            $order = $this->orders->create($user, $address, $expectedCart, holdCart: $online);
-            $order->requires_online_payment = $online;
+            $order = $this->orders->create($user, $address, $expectedCart, holdCart: true);
+            $order->requires_online_payment = true;
             $order->checkout_key = $checkoutKey;
+            $order->checkout_fingerprint = $fingerprint;
             $order->save();
-
-            if (!$online) {
-                return [$order, null];
-            }
 
             return [$order, $this->prepareAttempt($order)];
         });

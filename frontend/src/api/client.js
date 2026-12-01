@@ -65,6 +65,9 @@ export function createApi(onUnauthorized = () => {}, { browserSession = false } 
             fields = Object.fromEntries(Object.entries(data?.errors || {}).slice(0, 30).map(([key, messages]) => [key, [messages].flat().filter(value => typeof value === 'string').slice(0, 4).map(value => value.slice(0, 300))]))
             errors = Object.values(fields).flat()
               .filter(value => typeof value === 'string').slice(0, 12).map(value => value.slice(0, 300))
+          } else if (response.status === 409 && checkoutKey) {
+            const data = await response.json().catch(() => null)
+            if (typeof data?.message === 'string') errors = [data.message.slice(0, 300)]
           }
           throw new ApiError(response.status, errors, fields)
         }

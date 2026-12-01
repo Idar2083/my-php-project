@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import { cartExceedsLimits, limitMessage, remainingQuantity, visibleCart } from '../cartLimits.js'
 import RequestError from './RequestError.vue'
 import ProductPhoto from './ProductPhoto.vue'
 import QuantityStepper from './QuantityStepper.vue'
@@ -10,6 +11,7 @@ const props = defineProps({
   error: Error, errors: Object, importError: Error, guestErrors: Object,
 })
 defineEmits(['checkout', 'catalog', 'adjust', 'remove', 'retry', 'retry-row', 'import', 'guest-adjust', 'guest-remove'])
+const effectiveItems = computed(() => visibleCart(props.items, props.pending, props.paused))
 const total = computed(() => totalAmount(props.items))
 </script>
 
@@ -33,12 +35,14 @@ const total = computed(() => totalAmount(props.items))
           </div>
           <div class="cart-controls">
             <QuantityStepper :quantity="paused?.has(String(item.id)) ? item.quantity : (pending?.[item.id]?.quantity ?? item.quantity)" :name="item.product.name"
+              :increase-disabled="!remainingQuantity(effectiveItems, item.product)"
               :disabled="busy || paused?.has(String(item.id)) || pending?.[item.id]?.remove" @adjust="$emit('adjust', item, $event)" />
             <strong class="line-total">{{ formatAmount(totalAmount([item])) }}</strong>
             <button class="text-button" :disabled="busy || pending?.[item.id]?.remove"
               :aria-label="`Удалить: ${item.product.name}`" @click="$emit('remove', item)">Удалить</button>
           </div>
           <p v-if="pending?.[item.id] && !paused?.has(String(item.id))" class="muted" role="status">Сохраняем изменение…</p>
+          <p v-if="!remainingQuantity(effectiveItems, item.product)" class="muted">{{ limitMessage }}</p>
           <RequestError :error="errors?.[item.id]" />
           <button v-if="paused?.has(String(item.id))" class="secondary" :disabled="busy"
             @click="$emit('retry-row', item.id)">Сверить и повторить изменение</button>
@@ -49,7 +53,7 @@ const total = computed(() => totalAmount(props.items))
         <p class="total">{{ formatAmount(total) }}</p>
         <p class="muted">Окончательную стоимость рассчитает сервер при оформлении.</p>
         <p v-if="guestItems?.length" class="muted">Гостевые товары останутся в браузере, если оформить только товары аккаунта.</p>
-        <button :disabled="busy || loading || !!error" @click="$emit('checkout')">Оформить заказ</button>
+        <button :disabled="busy || loading || !!error || cartExceedsLimits(effectiveItems) || Object.keys(pending ?? {}).length > 0" @click="$emit('checkout')">Оформить заказ</button>
       </aside>
     </div>
     <section v-if="guestItems?.length" class="panel guest-transfer">
@@ -64,13 +68,15 @@ const total = computed(() => totalAmount(props.items))
           </div>
           <div class="cart-controls">
             <QuantityStepper :quantity="item.quantity" :name="item.product.name" :disabled="busy"
+              :increase-disabled="!remainingQuantity(guestItems, item.product)"
               @adjust="$emit('guest-adjust', item, $event)" />
             <button class="text-button" :disabled="busy" @click="$emit('guest-remove', item)">Удалить</button>
           </div>
+          <p v-if="!remainingQuantity(guestItems, item.product)" class="muted">{{ limitMessage }}</p>
           <RequestError :error="guestErrors?.[item.id]" />
         </li>
       </ul>
-      <button :disabled="busy || loading" @click="$emit('import')">{{ busy ? 'Переносим…' : 'Повторить перенос' }}</button>
+      <button :disabled="busy || loading || cartExceedsLimits(guestItems)" @click="$emit('import')">{{ busy ? 'Переносим…' : 'Повторить перенос' }}</button>
     </section>
   </section>
 </template>

@@ -18,7 +18,10 @@ class OrderResource extends JsonResource
             'status' => $this->resource->status,
             'total_price' => $this->resource->total_price,
             'delivery_method' => $this->resource->delivery_method,
-            'address' => [
+            'payment_method' => $this->resource->requires_online_payment ? 'online' : 'manual',
+            'paid_at' => $this->resource->paid_at,
+            'pickup_address' => $this->resource->delivery_method === 'pickup' ? config('orders.pickup_address') : null,
+            'address' => $this->resource->region === null ? null : [
                 'region' => $this->resource->region,
                 'city' => $this->resource->city,
                 'street' => $this->resource->street,
