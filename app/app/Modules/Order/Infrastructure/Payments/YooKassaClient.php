@@ -201,7 +201,7 @@ final class YooKassaClient
     private function request(array $settings, ?Payment $payment = null, ?string $readUrl = null, ?int $timeout = null): Response
     {
         $context = [
-            'operation' => $payment !== null ? 'create_payment' : (str_contains((string) $readUrl, '?') ? 'list_payments' : 'get_payment'),
+            'operation' => $payment instanceof Payment ? 'create_payment' : (str_contains((string) $readUrl, '?') ? 'list_payments' : 'get_payment'),
             'payment_id' => $payment?->id,
         ];
         $totalTimeout = min($settings['timeout'], $timeout ?? $settings['timeout']);

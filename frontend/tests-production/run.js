@@ -73,7 +73,7 @@ ${['pg_data_prod', 'rabbitmq_data_prod', 'minio_data_prod'].map(volume => `  ${v
 `)
 const composeArgs = [
   'compose', '--project-name', project,
-  '--env-file', join(root, '.env'), '--env-file', envFile,
+  '--env-file', envFile,
   '-f', join(root, 'docker-compose.yml'), '-f', join(root, 'docker-compose.prod.yml'), '-f', override,
 ]
 function run(command, args, { capture = false, env = environment, timeout = 1200000 } = {}) {
