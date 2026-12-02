@@ -59,13 +59,14 @@ use OpenApi\Attributes as OA;
 )]
 #[OA\Schema(
     schema: 'CreatedOrder',
-    required: ['id', 'status', 'total_price', 'delivery_method', 'payment_method', 'paid_at', 'pickup_address', 'address', 'items', 'created_at'],
+    required: ['id', 'status', 'total_price', 'delivery_method', 'payment_method', 'test_order', 'paid_at', 'pickup_address', 'address', 'items', 'created_at'],
     properties: [
         new OA\Property(property: 'id', type: 'integer'),
         new OA\Property(property: 'status', description: 'Current order status. Manual checkout and pending online checkout return created.', type: 'string', enum: ['created', 'paid', 'in_process', 'completed', 'cancelled', 'delivering']),
         new OA\Property(property: 'total_price', description: 'Server-calculated sum of unit price times quantity; decimal serialized as a string with two decimal places.', type: 'string', example: '1000.00'),
         new OA\Property(property: 'delivery_method', type: 'string', enum: ['delivery', 'pickup', 'courier']),
         new OA\Property(property: 'payment_method', type: 'string', enum: ['manual', 'online']),
+        new OA\Property(property: 'test_order', description: 'Whether the order was created for test payments.', type: 'boolean'),
         new OA\Property(property: 'paid_at', type: 'string', format: 'date-time', nullable: true),
         new OA\Property(property: 'pickup_address', type: 'string', nullable: true),
         new OA\Property(property: 'address', ref: '#/components/schemas/OrderAddress'),

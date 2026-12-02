@@ -23,7 +23,7 @@ use OpenApi\Attributes as OA;
         new OA\Response(response: 200, description: 'Replay of an existing checkout.', content: new OA\JsonContent(ref: '#/components/schemas/CreateOrderResponse')),
         new OA\Response(response: 201, description: 'Order and payment attempt created.', content: new OA\JsonContent(ref: '#/components/schemas/CreateOrderResponse', example: ['data' => [
             'id' => 1, 'status' => 'created', 'total_price' => '1000.00', 'delivery_method' => 'delivery',
-            'payment_method' => 'online', 'paid_at' => null, 'pickup_address' => null,
+            'payment_method' => 'online', 'test_order' => true, 'paid_at' => null, 'pickup_address' => null,
             'address' => ['region' => 'Moscow Region', 'city' => 'Moscow', 'street' => 'Tverskaya', 'house' => '1', 'entrance' => null, 'apartment' => null, 'postal_code' => '125009'],
             'items' => [['id' => 1, 'product_id' => 1, 'product_name' => 'Pepperoni', 'quantity' => 2, 'price' => '500.00', 'product' => ['id' => 1, 'name' => 'Pepperoni', 'price' => 500, 'category' => 'pizza', 'description' => 'Test product', 'weight' => '0.550', 'weight_g' => null, 'volume_ml' => null, 'image_url' => null]]],
             'created_at' => '2026-10-09T12:00:00.000000Z',
