@@ -63,7 +63,6 @@ onMounted(() => { if (!order.value) void run(readOrder) })
     <p v-if="busy" role="status">Проверяем состояние оплаты…</p>
     <RequestError :error="error" />
     <OrderDetails v-if="order" :order="order" :payment="current">
-      <p v-if="paid && order.status === 'cancelled'">Заказ отменён.</p>
       <p v-if="current?.error?.message" class="notice warning">{{ current.error.message }}</p>
     </OrderDetails>
     <div class="actions">

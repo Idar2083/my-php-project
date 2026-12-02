@@ -13,6 +13,7 @@ use App\Modules\Order\Domain\Enums\PaymentStatus;
 use App\Modules\Order\Domain\Models\DTO\AddressDto;
 use App\Modules\Order\Domain\Models\Order;
 use App\Modules\Order\Domain\Models\OrderItem;
+use App\Modules\Order\Domain\TestPaymentEnvironment;
 use App\Shared\Application\Exceptions\TranslatableException;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
@@ -105,7 +106,7 @@ class OrderService
      */
     public function getOrders(User $user, ?int $page = null): Collection|LengthAwarePaginator
     {
-        $query = Order::query()
+        $query = $this->storefrontOrders(Order::query())
             ->where('user_id', $user->id)
             ->with('items.product')
             ->latest()
@@ -128,7 +129,7 @@ class OrderService
      */
     public function getAdminOrders(int $page): LengthAwarePaginator
     {
-        return $this->adminOrderQuery()
+        return $this->storefrontOrders($this->adminOrderQuery())
             ->orderByDesc('id')->paginate(perPage: 30, page: $page);
     }
 
@@ -179,6 +180,15 @@ class OrderService
     }
 
     /**
+     * @param Builder<Order> $query
+     * @return Builder<Order>
+     */
+    private function storefrontOrders(Builder $query): Builder
+    {
+        return TestPaymentEnvironment::allowsTestPayments() ? $query : $query->where('test_order', false);
+    }
+
+    /**
      * @return Builder<Order>
      */
     private function adminOrderQuery(): Builder
@@ -188,8 +198,6 @@ class OrderService
             ->withExists([
                 'payments',
                 'payments as pending_payment_exists' => static fn (Builder $query) => $query->where('status', PaymentStatus::PENDING),
-                'payments as succeeded_test_payment_exists' => static fn (Builder $query) => $query
-                    ->where('status', PaymentStatus::SUCCEEDED)->where('test', true),
             ]);
     }
 }

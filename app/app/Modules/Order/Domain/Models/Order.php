@@ -7,7 +7,6 @@ namespace App\Modules\Order\Domain\Models;
 use App\Modules\Auth\Domain\Models\User;
 use App\Modules\Order\Domain\Enums\OrderStatus;
 use App\Modules\Order\Domain\Enums\PaymentStatus;
-use App\Modules\Order\Domain\TestPaymentEnvironment;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -29,6 +28,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $postal_code
  * @property string|null $checkout_fingerprint
  * @property Carbon|null $paid_at
+ * @property bool $test_order
  * @property bool $requires_online_payment
  * @property string|null $checkout_key
  * @property bool|null $payments_exists
@@ -36,6 +36,8 @@ use Illuminate\Support\Carbon;
  */
 class Order extends Model
 {
+    protected $attributes = ['test_order' => false];
+
     protected $fillable = [
         'user_id',
         'status',
@@ -82,14 +84,12 @@ class Order extends Model
         }
 
         if ($status === OrderStatus::PAID) {
-            return !$this->requires_online_payment && !($this->payments_exists ?? $this->payments()->exists());
+            return !$this->test_order && !$this->requires_online_payment && !($this->payments_exists ?? $this->payments()->exists());
         }
 
         if (
-            $this->requires_online_payment && $status !== OrderStatus::CANCELLED
-            && ($this->paid_at === null || (!TestPaymentEnvironment::allowsTestPayments()
-                && ($this->succeeded_test_payment_exists ?? $this->payments()
-                    ->where('status', PaymentStatus::SUCCEEDED)->where('test', true)->exists())))
+            $status !== OrderStatus::CANCELLED
+            && ($this->test_order || ($this->requires_online_payment && $this->paid_at === null))
         ) {
             return false;
         }
@@ -104,6 +104,7 @@ class Order extends Model
             'total_price' => 'decimal:2',
             'paid_at' => 'datetime',
             'requires_online_payment' => 'boolean',
+            'test_order' => 'boolean',
         ];
     }
 }

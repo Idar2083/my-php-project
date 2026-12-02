@@ -361,6 +361,7 @@ final class YooKassaWebhookTest extends TestCase
             'postal_code' => '634000',
         ]);
         $order->requires_online_payment = true;
+        $order->test_order = true;
         $order->save();
 
         $payment = app(PaymentService::class)->startAttempt($order->id, true);

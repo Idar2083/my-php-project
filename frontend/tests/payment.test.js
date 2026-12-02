@@ -253,7 +253,7 @@ it('shows a confirmed payment separately from order cancellation and offers no n
 
   expect(wrapper.text()).toContain('Оплата подтверждена.')
   expect(wrapper.text()).toContain('Онлайн-оплата через YooKassa (тестовая)')
-  expect(wrapper.text()).toContain('Заказ отменён.')
+  expect(wrapper.text()).toContain('Заказ отменён, платёж требует обработки администратором.')
   expect(wrapper.text()).not.toMatch(/Ожидаем подтверждения|возврат|Оплатить заново|Продолжить оплату/i)
   expect(request).not.toHaveBeenCalled()
   expect(redirectToPayment).not.toHaveBeenCalled()

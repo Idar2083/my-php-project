@@ -52,7 +52,7 @@ final class OnlinePaymentService
                 ->first();
 
             if ($order !== null) {
-                if (!$order->requires_online_payment || $order->checkout_fingerprint !== $fingerprint) {
+                if (!$order->test_order || !$order->requires_online_payment || $order->checkout_fingerprint !== $fingerprint) {
                     throw new TranslatableException('api.order.checkout_key_conflict');
                 }
 
@@ -63,6 +63,7 @@ final class OnlinePaymentService
 
             $order = $this->orders->create($user, $address, $expectedCart, holdCart: true);
             $order->requires_online_payment = true;
+            $order->test_order = true;
             $order->checkout_key = $checkoutKey;
             $order->checkout_fingerprint = $fingerprint;
             $order->save();
@@ -76,6 +77,7 @@ final class OnlinePaymentService
         return DB::transaction(function () use ($user, $orderId, $paymentId, $replaceCanceled): Payment {
             $order = Order::query()
                 ->where('user_id', $user->id)
+                ->where('test_order', true)
                 ->where('requires_online_payment', true)
                 ->lockForUpdate()
                 ->findOrFail($orderId);

@@ -25,7 +25,7 @@ final class PaymentTest extends TestCase
 
     public function test_attempt_snapshots_order_and_blocks_a_second_attempt_even_without_provider_id(): void
     {
-        $order = $this->createOrder();
+        $order = $this->createOrder(testOrder: true);
         $service = new PaymentService();
         $payment = $service->startAttempt($order->id, true)->refresh();
 
@@ -47,7 +47,7 @@ final class PaymentTest extends TestCase
 
     public function test_canceled_attempt_allows_retry_and_late_events_cannot_change_terminal_payments(): void
     {
-        $order = $this->createOrder();
+        $order = $this->createOrder(testOrder: true);
         $service = new PaymentService();
         $first = $service->startAttempt($order->id, true);
         $service->recordProviderState($first->id, 'first', PaymentStatus::CANCELED, '499.90', 'RUB', true);
@@ -85,7 +85,7 @@ final class PaymentTest extends TestCase
 
     public function test_production_cannot_apply_test_success_to_existing_attempt(): void
     {
-        $order = $this->createOrder();
+        $order = $this->createOrder(testOrder: true);
         $order->requires_online_payment = true;
         $order->save();
         $service = new PaymentService();
@@ -106,7 +106,7 @@ final class PaymentTest extends TestCase
 
     public function test_production_cannot_advance_an_order_with_a_previously_confirmed_test_payment(): void
     {
-        $order = $this->createOrder();
+        $order = $this->createOrder(testOrder: true);
         $order->requires_online_payment = true;
         $order->save();
         $service = new PaymentService();
@@ -134,6 +134,76 @@ final class PaymentTest extends TestCase
         $service->startAttempt($order->id, true);
     }
 
+    public function test_test_order_cannot_be_fulfilled_even_in_the_test_environment(): void
+    {
+        $order = $this->createOrder(testOrder: true);
+        $service = new PaymentService();
+        $payment = $service->startAttempt($order->id, true);
+        $service->recordProviderState($payment->id, 'external', PaymentStatus::SUCCEEDED, '499.90', 'RUB', true);
+
+        $orders = new OrderService();
+        $details = (new AdminOrderResource($orders->getAdminOrder($order->id)))->resolve();
+        self::assertTrue($details['test_order']);
+        self::assertSame(['cancelled'], $details['allowed_statuses']);
+
+        foreach ([OrderStatus::IN_PROCESS, OrderStatus::DELIVERING, OrderStatus::COMPLETED] as $status) {
+            try {
+                $orders->updateStatus($order->id, $status);
+                self::fail('Expected fulfillment to be blocked.');
+            } catch (TranslatableException $exception) {
+                self::assertSame('api.order.payment_controls_status', $exception->translationKey());
+            }
+        }
+
+        self::assertSame(OrderStatus::PAID, $order->refresh()->status);
+    }
+
+    public function test_test_attempt_cannot_be_started_for_an_ordinary_order(): void
+    {
+        $order = $this->createOrder();
+
+        try {
+            (new PaymentService())->startAttempt($order->id, true);
+            self::fail('Expected the test attempt to be rejected.');
+        } catch (\DomainException) {
+            self::assertFalse($order->payments()->exists());
+            self::assertNull($order->refresh()->paid_at);
+        }
+    }
+
+    public function test_test_success_cannot_be_applied_to_an_ordinary_order_with_a_mismatched_attempt(): void
+    {
+        $order = $this->createOrder();
+        $service = new PaymentService();
+        $payment = $service->startAttempt($order->id, false);
+        $payment->test = true;
+        $payment->save();
+
+        try {
+            $service->recordProviderState($payment->id, 'external', PaymentStatus::SUCCEEDED, '499.90', 'RUB', true);
+            self::fail('Expected the test snapshot to be rejected.');
+        } catch (\DomainException) {
+            self::assertSame(PaymentStatus::PENDING, $payment->refresh()->status);
+            self::assertSame(OrderStatus::CREATED, $order->refresh()->status);
+            self::assertNull($order->paid_at);
+        }
+    }
+
+    public function test_verified_success_records_payment_without_reopening_cancelled_order(): void
+    {
+        $order = $this->createOrder(testOrder: true);
+        $service = new PaymentService();
+        $payment = $service->startAttempt($order->id, true);
+        $order->status = OrderStatus::CANCELLED;
+        $order->save();
+
+        $service->recordProviderState($payment->id, 'external', PaymentStatus::SUCCEEDED, '499.90', 'RUB', true);
+
+        self::assertSame(PaymentStatus::SUCCEEDED, $payment->refresh()->status);
+        self::assertSame(OrderStatus::CANCELLED, $order->refresh()->status);
+        self::assertNotNull($order->paid_at);
+    }
+
     #[DataProvider('invalidSnapshots')]
     public function test_invalid_provider_snapshot_leaves_payment_and_order_pending(
         string $providerId,
@@ -141,7 +211,7 @@ final class PaymentTest extends TestCase
         string $currency,
         bool $test,
     ): void {
-        $order = $this->createOrder();
+        $order = $this->createOrder(testOrder: true);
         $service = new PaymentService();
         $payment = $service->startAttempt($order->id, true);
         $service->recordProviderState($payment->id, 'bound', PaymentStatus::PENDING, '499.90', 'RUB', true);
@@ -233,9 +303,9 @@ final class PaymentTest extends TestCase
         yield 'terminal status without provider id' => [['status' => 'succeeded'], '23514'];
     }
 
-    private function createOrder(): Order
+    private function createOrder(bool $testOrder = false): Order
     {
-        return Order::query()->create([
+        $order = Order::query()->create([
             'user_id' => User::factory()->create()->id,
             'status' => OrderStatus::CREATED,
             'total_price' => '499.90',
@@ -246,5 +316,9 @@ final class PaymentTest extends TestCase
             'house' => '1',
             'postal_code' => '125009',
         ]);
+        $order->test_order = $testOrder;
+        $order->save();
+
+        return $order;
     }
 }

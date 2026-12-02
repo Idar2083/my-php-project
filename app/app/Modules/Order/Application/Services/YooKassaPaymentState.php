@@ -37,7 +37,8 @@ final class YooKassaPaymentState
 
         try {
             return DB::transaction(function () use ($snapshot, $providerId, $event, $paymentId, $orderId): bool {
-                $order = Order::query()->where('requires_online_payment', true)->lockForUpdate()->find($orderId);
+                $order = Order::query()->where('requires_online_payment', true)->where('test_order', true)
+                    ->lockForUpdate()->find($orderId);
                 $payment = $order?->payments()->lockForUpdate()->find($paymentId);
 
                 if (

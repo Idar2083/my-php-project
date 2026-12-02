@@ -287,6 +287,29 @@ final class YooKassaSyncTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    public function test_scheduler_recovers_an_expired_payment_reservation_after_worker_loss(): void
+    {
+        $payment = $this->attempt();
+        $oldReservation = now()->subDay();
+        $payment->sync_queued_at = $oldReservation;
+        $payment->next_sync_at = $oldReservation->copy()->addSeconds(75);
+        $payment->save();
+        Http::fake([self::LIST_URL . '/provider-1' => Http::response($this->snapshot($payment, 'succeeded'))]);
+
+        $this->artisan('payments:sync')->assertSuccessful();
+        $this->assertDatabaseCount('jobs', 1);
+        self::assertEquals(now(), $payment->refresh()->sync_queued_at);
+
+        $stale = new SyncYooKassaPayment($payment->id, $oldReservation->toDateTimeString());
+        $stale->handle(app(YooKassaPaymentSync::class));
+        Http::assertNothingSent();
+
+        $this->workerOnce();
+        self::assertSame(PaymentStatus::SUCCEEDED, $payment->refresh()->status);
+        $this->assertDatabaseCount('jobs', 0);
+        Http::assertSentCount(1);
+    }
+
     public function test_scheduler_does_not_enqueue_recent_unbound_attempts_or_terminal_payments(): void
     {
         $unbound = $this->attempt(null);
@@ -478,6 +501,7 @@ final class YooKassaSyncTest extends TestCase
             'postal_code' => '634000',
         ]);
         $order->requires_online_payment = true;
+        $order->test_order = true;
         $order->save();
 
         $payment = app(PaymentService::class)->startAttempt($order->id, true);

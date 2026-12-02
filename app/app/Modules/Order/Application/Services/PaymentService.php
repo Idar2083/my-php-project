@@ -22,6 +22,7 @@ class PaymentService
 
             if (
                 ($test && !TestPaymentEnvironment::allowsTestPayments())
+                || $test !== $order->test_order
                 || $order->status !== OrderStatus::CREATED
                 || $order->paid_at !== null
                 || $order->total_price <= 0
@@ -61,6 +62,7 @@ class PaymentService
 
             if (
                 ($test && !TestPaymentEnvironment::allowsTestPayments())
+                || $test !== $order->test_order
                 || trim($providerPaymentId) === ''
                 || ($payment->provider_payment_id !== null && $payment->provider_payment_id !== $providerPaymentId)
                 || $payment->amount !== $amount
@@ -87,7 +89,9 @@ class PaymentService
             }
 
             if ($status === PaymentStatus::SUCCEEDED) {
-                $order->status = OrderStatus::PAID;
+                if ($order->status !== OrderStatus::CANCELLED) {
+                    $order->status = OrderStatus::PAID;
+                }
                 $order->paid_at = $syncedAt;
                 $order->save();
             }
