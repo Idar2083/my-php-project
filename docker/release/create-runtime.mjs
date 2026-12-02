@@ -32,7 +32,9 @@ export function createRuntime(directory, port = '8080', publicUrl) {
     POSTGRES_DB: 'pizza', POSTGRES_USER: 'pizza', POSTGRES_PASSWORD: databasePassword,
     REDIS_PASSWORD: secret(), PRODUCTS_CACHE_TTL: '3600',
     RABBITMQ_USER: 'pizza', RABBITMQ_PASSWORD: secret(),
-    MINIO_ROOT_USER: 'pizza', MINIO_ROOT_PASSWORD: secret(), MINIO_BUCKET: 'reports',
+    MINIO_ROOT_USER: 'pizza', MINIO_ROOT_PASSWORD: secret(),
+    MINIO_APP_USER: 'app-' + randomBytes(8).toString('hex'), MINIO_APP_PASSWORD: secret(),
+    MINIO_BUCKET: 'reports',
     // Required only while interpolating the base development Compose file.
     // All these published ports are removed by the production override.
     POSTGRES_PORT: '5432', REDIS_PORT: '6379', RABBITMQ_PORT: '5672',
@@ -50,11 +52,72 @@ export function createRuntime(directory, port = '8080', publicUrl) {
   } finally { fs.rmSync(temporary, { recursive: true }) }
 }
 
+// Adds only app identity values to a legacy private runtime.env. Existing
+// settings are preserved and generated credentials are never returned.
+export function ensureMinioAppCredentials(directory) {
+  const stat = fs.lstatSync(directory)
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0 || fs.realpathSync(directory) !== directory) {
+    throw new Error('PRIVATE_DIRECTORY_REQUIRED')
+  }
+
+  const destination = join(directory, 'runtime.env')
+  const existing = fs.lstatSync(destination, { throwIfNoEntry: false })
+  if (!existing || !existing.isFile() || existing.uid !== process.getuid() || (existing.mode & 0o777) !== 0o600) {
+    throw new Error('PRIVATE_FILE_REQUIRED')
+  }
+
+  const content = fs.readFileSync(destination, 'utf8')
+  const lines = content.split(/\r?\n/)
+  const value = key => {
+    const matches = lines.filter(line => line.startsWith(key + '='))
+    if (matches.length > 1) throw new Error('INVALID_RUNTIME_IDENTITY')
+    return matches.length ? matches[0].slice(key.length + 1) : null
+  }
+  const user = value('MINIO_APP_USER')
+  const password = value('MINIO_APP_PASSWORD')
+  const rootUser = value('MINIO_ROOT_USER')
+  const rootPassword = value('MINIO_ROOT_PASSWORD')
+  if (!rootUser || !rootPassword) throw new Error('MINIO_ROOT_CREDENTIALS_REQUIRED')
+  if (user !== null && password !== null) {
+    if (!/^app-?[a-f0-9]{16}$/.test(user) || !/^[A-Za-z0-9_-]{32,128}$/.test(password) ||
+      user === rootUser || password === rootPassword) {
+      throw new Error('INVALID_RUNTIME_IDENTITY')
+    }
+    return false
+  }
+  if (user !== null || password !== null) throw new Error('INCOMPLETE_RUNTIME_IDENTITY')
+
+  const appUser = 'app' + randomBytes(8).toString('hex')
+  const appPassword = randomBytes(32).toString('base64url')
+  if (appUser === rootUser || appPassword === rootPassword) throw new Error('MINIO_APP_IDENTITY_COLLISION')
+  const updated = content + (content.endsWith('\n') || content.length === 0 ? '' : '\n') +
+    `MINIO_APP_USER=${appUser}\nMINIO_APP_PASSWORD=${appPassword}\n`
+  const temporary = fs.mkdtempSync(join(directory, '.runtime-app-'))
+  try {
+    const staged = join(temporary, 'runtime.env')
+    const fd = fs.openSync(staged, 'wx', 0o600)
+    try {
+      fs.writeFileSync(fd, updated, { encoding: 'utf8' })
+      fs.fsyncSync(fd)
+    } finally { fs.closeSync(fd) }
+    fs.renameSync(staged, destination)
+    const directoryFd = fs.openSync(directory, 'r')
+    try { fs.fsyncSync(directoryFd) } finally { fs.closeSync(directoryFd) }
+    return true
+  } finally { fs.rmSync(temporary, { recursive: true }) }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const [directory, port, publicUrl, ...extra] = process.argv.slice(2)
-    if (!directory || extra.length) throw new Error('INVALID_ARGUMENTS')
-    console.log(createRuntime(resolve(directory), port, publicUrl) ? 'Private runtime file created.' : 'Existing private runtime file preserved; review its configuration separately.')
+    const [command, ...args] = process.argv.slice(2)
+    if (command === 'ensure-minio-app-credentials') {
+      if (args.length !== 1) throw new Error('INVALID_ARGUMENTS')
+      console.log(ensureMinioAppCredentials(resolve(args[0])) ? 'Private MinIO application credentials added.' : 'Private MinIO application credentials already present.')
+    } else {
+      const [directory, port, publicUrl, ...extra] = [command, ...args]
+      if (!directory || extra.length) throw new Error('INVALID_ARGUMENTS')
+      console.log(createRuntime(resolve(directory), port, publicUrl) ? 'Private runtime file created.' : 'Existing private runtime file preserved; review its configuration separately.')
+    }
   } catch {
     process.stderr.write('Runtime preparation failed; expected DIRECTORY [PORT [PUBLIC_HTTPS_ORIGIN]]. Check private directory and destination permissions. Existing files were not overwritten.\n')
     process.exitCode = 1

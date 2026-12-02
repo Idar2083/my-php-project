@@ -8,7 +8,9 @@ use App\Modules\Auth\Domain\Models\User;
 use App\Modules\Cart\Domain\Models\Cart;
 use App\Modules\Cart\Domain\Models\CartItem;
 use App\Modules\Catalog\Domain\Models\Product;
+use App\Modules\Order\Application\Services\OrderService;
 use App\Modules\Order\Domain\Enums\OrderStatus;
+use App\Modules\Order\Domain\Models\DTO\AddressDto;
 use App\Modules\Order\Domain\Models\Order;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
@@ -105,12 +107,9 @@ final class AdminOrdersTest extends TestCase
         $product = Product::factory()->create(['name' => 'Original pizza', 'price' => 12.50]);
         $cart = Cart::factory()->for($user)->create();
         CartItem::factory()->for($cart)->for($product)->create(['quantity' => 2]);
-        $this->asApiUser($user);
-        $response = $this->postJson('/api/orders', [
+        return app(OrderService::class)->create($user, AddressDto::fromArray([
             'region' => 'Region', 'city' => 'City', 'street' => 'Street', 'house' => '1',
             'postal_code' => '123456', 'delivery_method' => 'delivery',
-        ])->assertCreated();
-
-        return Order::query()->with('items')->findOrFail($response->json('data.id'));
+        ]));
     }
 }

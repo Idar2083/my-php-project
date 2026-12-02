@@ -1,54 +1,95 @@
 <script setup>
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { limitMessage, remainingQuantity } from '../cartLimits.js'
 import { fetchProducts } from '../api/products.js'
-
+import { formatAmount } from '../presentation.js'
+import ProductPhoto from './ProductPhoto.vue'
 import QuantityStepper from './QuantityStepper.vue'
 import RequestError from './RequestError.vue'
-import { formatAmount } from '../presentation.js'
 
-defineProps({ busy: Boolean, items: Array, feedback: Object })
+const props = defineProps({ busy: Boolean, items: Array, feedback: Object })
+const category = defineModel('category', { type: String, default: 'all' })
 const emit = defineEmits(['add', 'cart'])
 const quantities = reactive({})
-const categories = { pizza: 'Пицца', drink: 'Напиток' }
-
-function add(product) {
-  emit('add', product, quantities[product.id] || 1)
-}
-
+const categories = { pizza: 'Пицца', drink: 'Напитки', snack: 'Закуски', dessert: 'Десерты' }
+const filters = { all: 'Всё меню', pizza: 'Пицца', drink: 'Напитки', snack: 'Закуски', dessert: 'Десерты' }
 const status = ref('loading')
 const products = ref([])
 const meta = ref(null)
 const requestedPage = ref(1)
+const searchQuery = ref('')
+const sortOrder = ref('default')
+const allPagesLoaded = ref(false)
 let controller
 let timer
 
-async function load(page = requestedPage.value) {
+const filteredProducts = computed(() => {
+  const query = searchQuery.value.trim().toLocaleLowerCase('ru')
+  const matching = products.value.filter(product => {
+    const inCategory = category.value === 'all' || product.category.trim().toLowerCase() === category.value
+    const matchesQuery = !query || `${product.name} ${product.description || ''}`.toLocaleLowerCase('ru').includes(query)
+    return inCategory && matchesQuery
+  })
+  if (sortOrder.value === 'price-asc') return [...matching].sort((a, b) => a.price - b.price || a.id - b.id)
+  if (sortOrder.value === 'price-desc') return [...matching].sort((a, b) => b.price - a.price || a.id - b.id)
+  return matching
+})
+const pageCount = computed(() => Math.max(1, Math.ceil(filteredProducts.value.length / (meta.value?.per_page || 30))))
+const displayed = computed(() => {
+  const perPage = meta.value?.per_page || 30
+  const start = (requestedPage.value - 1) * perPage
+  return filteredProducts.value.slice(start, start + perPage)
+})
+const visibleStatus = computed(() => {
+  if (status.value === 'loading') return 'loading'
+  if (status.value === 'error') return 'error'
+  return filteredProducts.value.length ? 'success' : 'empty'
+})
+
+function available(product) { return remainingQuantity(props.items, product) }
+function selectedQuantity(product) { return Math.max(1, Math.min(quantities[product.id] ?? 1, available(product))) }
+function add(product, quantity = selectedQuantity(product)) {
+  if (quantity <= available(product)) emit('add', product, quantity)
+}
+function measurement(product) {
+  if (product.category.trim().toLowerCase() === 'drink') {
+    return product.volume_ml ? `Объём: ${product.volume_ml} мл` : ''
+  }
+
+  if (product.weight_g) return `Масса: ${product.weight_g} г`
+  return product.weight ? `Вес: ${product.weight}` : ''
+}
+
+async function loadAllPages() {
   controller?.abort()
   clearTimeout(timer)
   const request = new AbortController()
   controller = request
-  requestedPage.value = page
   status.value = 'loading'
-  timer = setTimeout(() => request.abort(), 10000)
-
+  timer = setTimeout(() => request.abort(), 30000)
   try {
-    let result = await fetchProducts(page, request.signal)
-    if (controller !== request || request.signal.aborted) return
-    if (result.meta.current_page !== page) throw new Error('Некорректная страница каталога')
-
-    // Recover once when products were removed; never loop on a changing catalog.
-    if (result.meta.total > 0 && result.meta.current_page > result.meta.last_page) {
-      requestedPage.value = result.meta.last_page
-      result = await fetchProducts(requestedPage.value, request.signal)
+    const first = meta.value?.current_page === 1 && products.value.length
+      ? { products: products.value, meta: meta.value }
+      : await fetchProducts(1, request.signal)
+    if (first.meta.current_page !== 1) throw new Error('Некорректная первая страница каталога')
+    const all = [...first.products]
+    for (let page = 2; page <= first.meta.last_page; page++) {
       if (controller !== request || request.signal.aborted) return
-      if (result.meta.current_page !== requestedPage.value ||
-        (result.meta.total > 0 && result.meta.current_page > result.meta.last_page)) {
-        throw new Error('Некорректная страница каталога')
+      const result = await fetchProducts(page, request.signal)
+      if (result.meta.current_page !== page || result.meta.total !== first.meta.total || result.meta.last_page !== first.meta.last_page) {
+        throw new Error('Каталог изменился во время загрузки. Обновите страницу и попробуйте ещё раз.')
       }
+      all.push(...result.products)
     }
-    products.value = result.products
-    meta.value = result.meta
-    status.value = products.value.length ? 'success' : 'empty'
+    if (controller !== request || request.signal.aborted) return
+    if (all.length !== first.meta.total || new Set(all.map(product => product.id)).size !== all.length) {
+      throw new Error('Не удалось загрузить полный каталог. Обновите страницу и попробуйте ещё раз.')
+    }
+    products.value = all
+    meta.value = first.meta
+    allPagesLoaded.value = true
+    requestedPage.value = 1
+    status.value = all.length ? 'success' : 'empty'
   } catch {
     if (controller === request) status.value = 'error'
   } finally {
@@ -56,7 +97,15 @@ async function load(page = requestedPage.value) {
   }
 }
 
-onMounted(() => load())
+function retryLoad() {
+  return loadAllPages()
+}
+
+watch([category, searchQuery, sortOrder], () => { requestedPage.value = 1 })
+watch(filteredProducts, () => {
+  if (requestedPage.value > pageCount.value) requestedPage.value = pageCount.value
+})
+onMounted(() => { void loadAllPages() })
 onUnmounted(() => {
   controller?.abort()
   controller = null
@@ -65,61 +114,70 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section :aria-busy="status === 'loading'">
-    <header>
-      <h1 tabindex="-1">Каталог товаров</h1>
-    </header>
+  <section id="store-menu" class="menu-section" :aria-busy="visibleStatus === 'loading'">
+    <header class="section-heading catalog-heading"><div><p class="eyebrow">Pizza &amp; Drinks</p><h1 tabindex="-1">Каталог</h1></div>
+      <p v-if="meta" class="count">{{ meta.total }} товаров в меню</p></header>
 
-    <section v-if="status === 'loading' && !products.length" class="state" role="status">
-      <span class="spinner" aria-hidden="true"></span>
-      <h2>Загружаем товары…</h2>
+    <section v-if="visibleStatus === 'loading' && !products.length" class="state" role="status">
+      <span class="spinner" aria-hidden="true"></span><h2>Загружаем товары…</h2>
     </section>
-    <p v-if="status === 'loading' && products.length" role="status">Загружаем товары…</p>
-    <section v-if="status === 'error'" class="state" role="alert">
-      <h2>Не удалось загрузить товары</h2>
-      <p>Проверьте соединение и попробуйте ещё раз.</p>
-      <button @click="load()">Повторить загрузку</button>
-    </section>
-    <section v-if="status === 'empty'" class="state" role="status">
-      <h2>Товаров пока нет</h2>
-      <p>Загляните позже — каталог будет пополняться.</p>
-    </section>
-    <section v-if="products.length" aria-label="Товары">
-      <p class="count">Всего товаров: {{ meta.total }}</p>
-      <ul class="products">
-        <li v-for="product in products" :key="product.id" :data-product-id="product.id">
-          <article>
-            <p v-if="categories[product.category.trim().toLowerCase()]" class="category">{{ categories[product.category.trim().toLowerCase()] }}</p>
-            <h2>{{ product.name }}</h2>
-            <p v-if="product.description && product.description.length <= 160" class="description">{{ product.description }}</p>
-            <details v-else-if="product.description" class="product-details">
-              <summary>Описание товара</summary><p class="description">{{ product.description }}</p>
-            </details>
-            <div class="product-purchase">
-              <p class="price">{{ formatAmount(product.price) }}</p>
-              <p v-if="product.weight" class="muted">Вес: {{ product.weight }}</p>
-              <QuantityStepper :name="product.name" :quantity="quantities[product.id] || 1" :disabled="busy"
-                @adjust="quantities[product.id] = (quantities[product.id] || 1) + $event" />
-              <button class="product-add" :disabled="busy" @click="add(product)">{{ feedback?.id === product.id && feedback.pending ? 'Добавляем…' : 'В корзину' }}</button>
-              <p v-if="items?.some(item => item.product.id === product.id)" class="muted">
-                В корзине: {{ items.find(item => item.product.id === product.id).quantity }}
-              </p>
-              <template v-if="feedback?.id === product.id">
-                <RequestError :error="feedback.error" />
-                <p v-if="feedback.added" class="added" role="status">Товар добавлен.</p>
-                <button v-if="feedback.added" class="text-button" @click="$emit('cart')">Перейти в корзину</button>
-              </template>
-            </div>
-          </article>
-        </li>
-      </ul>
+    <p v-if="visibleStatus === 'loading' && products.length" role="status">Загружаем меню…</p>
+    <section v-if="visibleStatus === 'error'" class="state" role="alert">
+      <h2>Не удалось загрузить товары</h2><p>Проверьте соединение и попробуйте ещё раз.</p>
+      <button @click="retryLoad">Повторить загрузку</button>
     </section>
 
-    <nav v-if="meta?.last_page > 1"
-      class="pagination" aria-label="Страницы каталога">
-      <button :disabled="status === 'loading' || meta.current_page <= 1" @click="load(meta.current_page - 1)">Назад</button>
-      <span>Страница {{ meta.current_page }} из {{ meta.last_page }}</span>
-      <button :disabled="status === 'loading' || meta.current_page >= meta.last_page" @click="load(meta.current_page + 1)">Далее</button>
-    </nav>
+    <div v-if="visibleStatus !== 'loading' && visibleStatus !== 'error'" class="catalog-tools panel">
+      <label class="search-field">Поиск по меню<input v-model="searchQuery" type="search" name="product-search" placeholder="Название или описание"></label>
+      <label>Сортировка<select v-model="sortOrder" name="product-sort"><option value="default">По умолчанию</option><option value="price-asc">Сначала дешевле</option><option value="price-desc">Сначала дороже</option></select></label>
+    </div>
+
+    <div v-if="status === 'success' && products.length" class="menu-layout">
+      <aside class="category-panel">
+        <h2>Категории</h2>
+        <div class="category-options" role="group" aria-label="Категории">
+          <button v-for="(label, value) in filters" :key="value" class="category-filter"
+            :aria-pressed="category === value" @click="category = value">{{ label }}</button>
+        </div>
+      </aside>
+      <section aria-label="Товары" class="menu-results">
+        <p class="count">Найдено: {{ filteredProducts.length }}<template v-if="category !== 'all'"> · {{ categories[category] || category }}</template></p>
+        <p v-if="!filteredProducts.length" class="state" role="status">По вашему запросу товаров не найдено.</p>
+        <ul v-else class="products">
+          <li v-for="product in displayed" :key="product.id" :data-product-id="product.id">
+            <article>
+              <ProductPhoto :product="product" />
+              <div class="product-body">
+                <p v-if="categories[product.category.trim().toLowerCase()]" class="category">{{ categories[product.category.trim().toLowerCase()] }}</p>
+                <h2>{{ product.name }}</h2>
+                <p v-if="product.description && product.description.length <= 160" class="description">{{ product.description }}</p>
+                <details v-else-if="product.description" class="product-details"><summary>Описание товара</summary><p class="description">{{ product.description }}</p></details>
+                <div class="product-purchase">
+                  <p class="price">{{ formatAmount(product.price) }}</p>
+                  <p v-if="measurement(product)" class="muted">{{ measurement(product) }}</p>
+                  <QuantityStepper :name="product.name" :quantity="selectedQuantity(product)" :disabled="busy" :max="available(product)"
+                    @adjust="quantities[product.id] = selectedQuantity(product) + $event" />
+                  <button class="product-add" :class="{ 'is-added': feedback?.id === product.id && feedback.added }"
+                    :aria-busy="feedback?.id === product.id && feedback.pending" :disabled="busy || !available(product)" @click="add(product)">{{ feedback?.id === product.id && feedback.pending ? 'Добавляем…' : 'В корзину' }}</button>
+                  <p v-if="!available(product)" class="muted">{{ limitMessage }}</p>
+                  <p v-if="items?.some(item => item.product.id === product.id)" class="muted">В корзине: {{ items.find(item => item.product.id === product.id).quantity }}</p>
+                  <template v-if="feedback?.id === product.id"><RequestError :error="feedback.error" />
+                    <p v-if="feedback.added" class="added" role="status">Товар добавлен.</p>
+                    <button v-if="feedback.added" class="text-button" @click="$emit('cart')">Перейти в корзину</button>
+                  </template>
+                </div>
+              </div>
+            </article>
+          </li>
+        </ul>
+        <nav v-if="pageCount > 1 && filteredProducts.length" class="pagination" aria-label="Страницы каталога">
+          <button :disabled="requestedPage <= 1" @click="requestedPage--">Назад</button>
+          <span>Страница {{ requestedPage }} из {{ pageCount }}</span>
+          <button :disabled="requestedPage >= pageCount" @click="requestedPage++">Далее</button>
+        </nav>
+      </section>
+    </div>
+
+    <section v-if="visibleStatus === 'empty'" class="state" role="status"><h2>Товаров пока нет</h2><p>Загляните позже — каталог будет пополняться.</p></section>
   </section>
 </template>

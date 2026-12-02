@@ -39,7 +39,7 @@ final class ProductBusinessRulesTest extends TestCase
     /** @return iterable<array{string}> */
     public static function categories(): iterable
     {
-        foreach (['pizza', 'Pizza', 'PIZZA', 'pIzZa', 'drink', 'Drink', 'DRINK'] as $category) {
+        foreach (['pizza', 'Pizza', 'PIZZA', 'pIzZa', 'drink', 'Drink', 'DRINK', 'snack', 'Snack', 'SNACK', 'dessert', 'Dessert', 'DESSERT'] as $category) {
             yield [$category];
         }
     }
@@ -71,6 +71,7 @@ final class ProductBusinessRulesTest extends TestCase
     {
         $id = $this->postJson('/api/products', ['category' => $category, 'price' => 19.99] + $this->productData())
             ->assertCreated()->assertJsonPath('data.category', $category)->json('data.id');
+        $this->putJson('/api/products/' . $id, ['category' => $category])->assertOk()->assertJsonPath('data.category', $category);
         $this->getJson('/api/products')->assertOk()->assertJsonPath('data.0.category', $category);
         $this->postJson('/api/cart/items', ['product_id' => $id, 'quantity' => 1])->assertOk();
         $this->assertDatabaseHas('products', ['id' => $id, 'category' => $category]);

@@ -14,10 +14,12 @@ cannot be repaired without an authoritative original value.
 
 ## Categories and existing rows
 
-Supported categories are pizza and drink, recognized case-insensitively with
-optional surrounding spaces. The stored label and API response are preserved:
-existing Pizza/Drink rows work without rewriting data. Category limits count all
-case variants together. New/updated unsupported categories are rejected. Existing
+Supported categories are pizza, drink, snack, and dessert, recognized
+case-insensitively with optional surrounding spaces. The stored label and API
+response are preserved: existing Pizza/Drink rows work without rewriting data.
+Category limits count all case variants together. Pizza and drink keep their
+existing category limits of 10 and 20; all categories share the existing 30-item
+order ceiling. New/updated unsupported categories are rejected. Existing
 unsupported labels are not silently recategorized or deleted; an operator must
 choose their correct category before those products can be purchased.
 No data migration or database schema change is required.

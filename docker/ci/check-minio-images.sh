@@ -35,6 +35,7 @@ docker run --rm -i --pull=never --network=none --read-only \
     --label "pizza.ci.minio-job=$CI_JOB_ID" \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -e DOCKER_HOST=unix:///var/run/docker.sock \
+    -e MINIO_COMPOSE_ROOT=/workspace \
     -e MINIO_IMAGE_DOCKER_TEST=1 \
     -e "MINIO_TEST_SERVER_IMAGE=$MINIO_CI_IMAGE" \
     -e "MINIO_TEST_CLIENT_IMAGE=$MINIO_MC_CI_IMAGE" \

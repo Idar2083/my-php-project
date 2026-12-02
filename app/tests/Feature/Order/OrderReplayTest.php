@@ -11,15 +11,19 @@ use App\Modules\Catalog\Domain\Models\Product;
 use App\Modules\Order\Domain\Enums\OrderStatus;
 use App\Modules\Order\Domain\Models\Order;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
+use Tests\Support\FakesYooKassaCheckout;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
 
 final class OrderReplayTest extends TestCase
 {
+    use FakesYooKassaCheckout;
     use RefreshDatabase;
 
     public function test_replaying_checkout_without_refilling_cart_does_not_create_another_order(): void
     {
+        $this->fakeYooKassaCheckout();
         $buyer = User::factory()->create();
         $cart = Cart::factory()->for($buyer)->create();
         $product = Product::factory()->create(['price' => '12.50']);
@@ -27,6 +31,7 @@ final class OrderReplayTest extends TestCase
         $this->withToken(JWTAuth::fromUser($buyer));
         $body = ['region' => 'Region', 'city' => 'City', 'street' => 'Street', 'house' => '1', 'postal_code' => '123456', 'delivery_method' => 'delivery'];
         $id = $this->postJson('/api/orders', $body)->assertCreated()->assertJsonPath('data.total_price', '25.00')->json('data.id');
+        $this->withHeader('Idempotency-Key', (string) Str::uuid());
         $this->postJson('/api/orders', $body)->assertUnprocessable()->assertJsonValidationErrors('cart')
             ->assertJsonMissingPath('trace')->assertJsonMissingPath('exception');
         $this->assertDatabaseCount('orders', 1);

@@ -65,6 +65,7 @@ export function recoverRelease(directory, manifest, bundle, runtime, backupRoot,
       ensure(launchPlan.configuration_sha256 === configurationHash(configuration, driver.backup.config, backupRoot), 'RECOVERY_CONFIG_CHANGED')
       // Validate all existing launch receipts before adopting partially started containers.
       const launch = new ReleaseRuntime(driver, launchFolder, launchPlan)
+      launch.loadSchedulerRepair()
       launch.guard()
       backupState = launchPlan.initial_state; backupPath = launchPlan.backup_path
     }

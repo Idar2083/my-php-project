@@ -1,3 +1,4 @@
+import { remainingQuantity, visibleCart } from './cartLimits.js'
 import { computed, reactive, ref } from 'vue'
 import { resource } from './api/client.js'
 
@@ -110,7 +111,7 @@ export function useServerCart(api, account) {
     const item = confirmed(id)
     if (!item || pending[id]?.remove) return
     const quantity = (pending[id]?.quantity ?? item.quantity) + delta
-    if (quantity < 1 || quantity > 30) return
+    if (quantity < 1 || (delta > 0 && delta > remainingQuantity(visibleCart(cart.value?.items, pending, paused), item.product))) return
     if (!paused.has(String(id))) delete rowErrors[id]
     pending[id] = { quantity }
     schedule()

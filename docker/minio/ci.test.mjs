@@ -102,6 +102,29 @@ test('CI separates infrastructure contracts from independent checks and preserve
   assert.ok(helper.indexOf('assert.equal(config.services[service].image, reference)') < helper.indexOf("compose('build'"))
 })
 
+test('S3 runtime identity is least-privilege scoped and root credentials stay out of application services', () => {
+  const base = fs.readFileSync(join(root, 'docker-compose.yml'), 'utf8')
+  const production = fs.readFileSync(join(root, 'docker-compose.prod.yml'), 'utf8').replaceAll('\r\n', '\n')
+  const php = base.split('\n  php:\n')[1].split('\n  nginx:\n')[0]
+  const initializer = base.split('\n  minio-init:\n')[1].split('\nvolumes:\n')[0]
+  assert.match(php, /AWS_ACCESS_KEY_ID: \$\{MINIO_APP_USER/)
+  assert.match(php, /AWS_SECRET_ACCESS_KEY: \$\{MINIO_APP_PASSWORD/)
+  assert.doesNotMatch(php, /MINIO_ROOT_(?:USER|PASSWORD)/)
+  assert.match(production, /x-storage-app-environment: &storage-app-environment[\s\S]*?AWS_ACCESS_KEY_ID: \$\{MINIO_APP_USER/)
+  assert.doesNotMatch(production.split('\nservices:\n')[1].split('\n  report-worker:\n')[0], /MINIO_ROOT_(?:USER|PASSWORD)/)
+  for (const operation of ['mc admin policy create', 'mc admin user info', 'mc admin user add', 'mc admin policy attach']) {
+    assert.ok(initializer.includes(operation), `missing MinIO provisioning operation ${operation}`)
+  }
+  assert.match(initializer, /mc admin user info local[\s\S]*PolicyName:[\s\S]*MemberOf:[\s\S]*pizza-application-storage/)
+  assert.match(initializer, /attach_application_policy=true[\s\S]*attach_application_policy=false[\s\S]*if \[ "\$\$attach_application_policy" = true \]/)
+  assert.match(initializer, /unexpected policy permissions/)
+  assert.match(initializer, /unexpected status or group permissions/)
+  assert.match(initializer, /MINIO_APP_POLICY_TEMPLATE:[\s\S]*s3:ListBucket[\s\S]*reports\/\*[\s\S]*product-images\/\*/)
+  assert.match(initializer, /s3:DeleteObject[\s\S]*product-images\/\*/)
+  assert.doesNotMatch(initializer, /s3:DeleteObject[^\n]*reports/)
+  assert.match(production, /minio-init:[\s\S]*MINIO_ROOT_USER:[\s\S]*MINIO_APP_USER:/)
+})
+
 test('production archive rejects incomplete, dirty or mismatched checkouts before archiving', () => {
   const folder = fs.mkdtempSync(join(tmpdir(), 'pizza-source-ci-'))
   try {

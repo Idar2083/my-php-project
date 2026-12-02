@@ -9,12 +9,15 @@ use App\Modules\Cart\Domain\Models\Cart;
 use App\Modules\Cart\Domain\Models\CartItem;
 use App\Modules\Catalog\Domain\Models\Product;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
 use OpenApi\Generator;
+use Tests\Support\FakesYooKassaCheckout;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
 
 final class OrderDocumentationTest extends TestCase
 {
+    use FakesYooKassaCheckout;
     use RefreshDatabase;
 
     public function test_specification_has_request_response_and_security_contract(): void
@@ -24,12 +27,12 @@ final class OrderDocumentationTest extends TestCase
         $this->assertSame('createOrder', $operation['operationId']);
         $this->assertSame([['bearerAuth' => []]], $operation['security']);
         $this->assertSame('bearer', $document['components']['securitySchemes']['bearerAuth']['scheme']);
-        $this->assertSame(['201', '401', '422'], array_map('strval', array_keys($operation['responses'])));
+        $this->assertSame(['200', '201', '401', '409', '422', '503'], array_map('strval', array_keys($operation['responses'])));
         $this->assertTrue($operation['requestBody']['required']);
         $this->assertSame('#/components/schemas/CreateOrderRequest', $operation['requestBody']['content']['application/json']['schema']['$ref']);
         $schemas = $document['components']['schemas'];
         $request = $schemas['CreateOrderRequest'];
-        $this->assertSame(['region', 'city', 'street', 'house', 'postal_code', 'delivery_method'], $request['required']);
+        $this->assertSame(['delivery_method'], $request['required']);
         foreach (['region', 'city', 'street', 'house', 'postal_code', 'delivery_method'] as $field) {
             $this->assertSame(1, $request['properties'][$field]['minLength']);
         }
@@ -51,7 +54,13 @@ final class OrderDocumentationTest extends TestCase
         $this->assertSame('#/components/schemas/Product', $schemas['OrderItem']['properties']['product']['$ref']);
         $this->assertSame('string', $schemas['OrderItem']['properties']['price']['type']);
         $this->assertSame('string', $schemas['CreatedOrder']['properties']['total_price']['type']);
-        $this->assertSame(['created'], $schemas['CreatedOrder']['properties']['status']['enum']);
+        $this->assertSame(['created', 'paid', 'in_process', 'completed', 'cancelled', 'delivering'], $schemas['CreatedOrder']['properties']['status']['enum']);
+        $this->assertSame(['online'], $request['properties']['payment_method']['enum']);
+        $this->assertTrue($operation['parameters'][0]['required']);
+        $this->assertSame('Idempotency-Key', $operation['parameters'][0]['name']);
+        $this->assertSame('#/components/schemas/OnlinePaymentAttempt', $schemas['CreateOrderResponse']['properties']['payment']['$ref']);
+        $this->assertSame('resumeOrderPayment', $document['paths']['/api/orders/{orderId}/payments/{paymentId}']['post']['operationId']);
+        $this->assertSame('retryCanceledOrderPayment', $document['paths']['/api/orders/{orderId}/payments/{paymentId}/retry']['post']['operationId']);
     }
 
     public function test_success_example_matches_http_response_and_clears_cart(): void
@@ -65,25 +74,29 @@ final class OrderDocumentationTest extends TestCase
         $expected['data']['items'][0]['id'] = $response->json('data.items.0.id');
         $expected['data']['items'][0]['product_id'] = $cart->items->first()->product_id;
         $expected['data']['items'][0]['product']['id'] = $cart->items->first()->product_id;
+        $expected['payment']['order_id'] = $expected['data']['id'];
+        $expected['payment']['id'] = $response->json('payment.id');
+        $expected['payment']['resume_url'] = '/api/orders/' . $expected['data']['id'] . '/payments/' . $expected['payment']['id'];
         $response->assertExactJson($expected);
         $this->assertDatabaseCount('cart_items', 0);
         $this->assertDatabaseHas('carts', ['id' => $cart->id]);
+        $this->withHeader('Idempotency-Key', (string) Str::uuid());
         $this->postJson('/api/orders', $this->request())->assertUnprocessable()
             ->assertExactJson($operation['responses']['422']['content']['application/json']['examples']['emptyCart']['value']);
     }
 
     public function test_optional_address_fields_and_supported_delivery_method(): void
     {
-        $this->cart(30);
+        $this->cart(10);
         $request = $this->request();
         unset($request['entrance'], $request['apartment']);
         $request['delivery_method'] = 'pickup';
         $request['total_price'] = 1;
         $request['items'] = [];
         $this->postJson('/api/orders', $request)->assertCreated()
-            ->assertJsonPath('data.address.entrance', null)->assertJsonPath('data.address.apartment', null)
-            ->assertJsonPath('data.delivery_method', 'pickup')->assertJsonPath('data.total_price', '15000.00')
-            ->assertJsonPath('data.items.0.quantity', 30);
+            ->assertJsonPath('data.address', null)
+            ->assertJsonPath('data.delivery_method', 'pickup')->assertJsonPath('data.total_price', '5000.00')
+            ->assertJsonPath('data.items.0.quantity', 10);
     }
 
     public function test_unsupported_delivery_method_matches_documented_error(): void
@@ -127,7 +140,8 @@ final class OrderDocumentationTest extends TestCase
     public function test_required_string_and_length_validation(): void
     {
         $this->cart(2);
-        $required = $this->document()['components']['schemas']['CreateOrderRequest']['required'];
+        $schema = $this->document()['components']['schemas']['CreateOrderRequest'];
+        $required = [...$schema['required'], ...$schema['oneOf'][1]['required']];
         $this->postJson('/api/orders', [])->assertUnprocessable()->assertJsonValidationErrors($required);
         foreach ($required as $field) {
             foreach (['', '   '] as $invalid) {
@@ -149,6 +163,7 @@ final class OrderDocumentationTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->fakeYooKassaCheckout();
         $this->withHeader('Accept-Language', 'en');
     }
 

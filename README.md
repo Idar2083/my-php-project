@@ -32,7 +32,9 @@
 Перед первым запуском заполните корневой `.env.local`:
 
 - `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`,
-  `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` — локальные учётные данные сервисов.
+  `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` — локальные административные учётные
+  данные сервисов. Для приложения задайте отдельные случайные
+  `MINIO_APP_USER` и `MINIO_APP_PASSWORD`; не используйте root credentials.
 - `JWT_SECRET` — случайный секрет JWT. Не используйте тестовые ключи.
 - Остальные параметры берутся из корневого `.env`: `POSTGRES_DB`, `POSTGRES_USER`,
   `MINIO_BUCKET`, `PRODUCTS_CACHE_TTL` и опубликованные порты. Меняйте их локально
@@ -42,9 +44,9 @@
 Development PHP читает `app/.env` через bind mount. Его `APP_KEY` нужно сгенерировать
 после установки Composer-зависимостей. JWT и подключения к PostgreSQL, Redis и
 RabbitMQ передаются из Compose; дублировать их в `app/.env` не требуется.
-Для S3/отчётов задайте в `app/.env` `AWS_ACCESS_KEY_ID` и `AWS_SECRET_ACCESS_KEY`
-равными локальным MinIO credentials, а `AWS_BUCKET` — `MINIO_BUCKET`;
-`AWS_ENDPOINT=http://minio:9000` и path-style уже заданы в шаблоне.
+При запуске Compose одноразовый `minio-init` создаёт bucket и ограниченную app
+identity. PHP получает эти отдельные credentials и использует настроенный Compose
+S3 disk; вручную задавать AWS credentials в `app/.env` не нужно.
 Не добавляйте эти локальные файлы и секреты в Git.
 
 MinIO и mc используются из собственных community-сборок. Перед запуском нужны
@@ -1000,6 +1002,224 @@ npm run test:production:isolated --prefix frontend
 VITE_API_BASE_URL=/shop-api npm run test:production:isolated --prefix frontend
 ```
 
+
+## Тестовая оплата через ЮKassa (этап 13)
+
+Этот сценарий предназначен для отдельного стенда с тестовым магазином.
+Реальные платежи этапом 13 не поддерживаются. Для локального тестирования
+используется существующий Compose project `pizza-backend`, отдельная PostgreSQL
+база `pizza_yookassa` и отдельная роль `pizza_yookassa`; основная локальная база
+не переключается. Тестовые ключи используйте только в изолированном локальном
+окружении.
+
+В production Compose `YOOKASSA_MODE` по умолчанию равен `disabled`, а opt-in
+изоляции тестовой базы выключен. Дополнительно приложение разрешает тестовые
+платежи только в `APP_ENV=testing` либо в `APP_ENV=local` при явном opt-in и
+совпадении маркера с фактически подключённой PostgreSQL-базой. В `production`
+эта проверка запрещает тестовый платёж независимо от значения `YOOKASSA_MODE`.
+Тестовые онлайн-заказы отмечены `test_order`. Они исключены из рабочих списков
+заказов и отчётов о продажах. Подтверждённая тестовая оплата доступна для
+сверки по номеру заказа, а переходы к сборке, доставке и завершению заблокированы.
+Для отменённого заказа с подтверждённой оплатой требуется обработка администратором.
+
+После deployment выполните [проверки production без записи](docker/release/RUNBOOK.md#приёмка-платежей-после-deployment).
+Сквозная проверка с созданием заказа выполняется отдельно на изолированном стенде.
+
+### Магазин и настройки
+
+Зарегистрируйтесь в личном кабинете ЮKassa и создайте **тестовый магазин**.
+Переключитесь на него, возьмите `shopId` в разделе «Настройки → Магазин» и
+секретный ключ в разделе «Интеграция → Ключи API». Проверьте выбранный магазин
+в кабинете. Сам по себе
+числовой `shopId` не определяет режим, а приложение принимает только ключи с
+префиксом `test_` и ответы с `test: true`. [Официальная инструкция по тестовому магазину](https://yookassa.ru/docs/support/merchant/payments/implement/test-store)
+
+Запускайте команды из корня проекта в существующем Compose project
+`pizza-backend`; отдельная копия проекта и отдельный Compose project не нужны.
+Используйте уже работающий PostgreSQL и созданные в нём базу `pizza_yookassa` и
+роль `pizza_yookassa` без доступа к основной базе. Для PHP задайте
+`DB_CONNECTION=pgsql`, `DB_DATABASE=pizza_yookassa`, `DB_USERNAME=pizza_yookassa`,
+адрес существующего PostgreSQL, пароль этой роли и обычные настройки локального
+приложения. Тестовые параметры PHP храните в игнорируемом Git файле
+`.env.yookassa.local`; не подменяйте ими `POSTGRES_DB` или `POSTGRES_USER` самого
+сервиса PostgreSQL. Если `SANCTUM_STATEFUL_DOMAINS` задан явно, включите hostname
+локального сайта. Дополнительно передайте следующие параметры PHP.
+
+| Переменная | Назначение |
+| --- | --- |
+| `YOOKASSA_MODE=test` | Включает тестовую оплату. По умолчанию `disabled`. |
+| `YOOKASSA_ISOLATED_TEST_ENVIRONMENT=true` | Явно разрешает тестовую оплату в `APP_ENV=local`. |
+| `YOOKASSA_TEST_DATABASE_MARKER` | UUID из комментария фактически подключённой PostgreSQL-базы. |
+| `YOOKASSA_SHOP_ID` | Числовой ID тестового магазина. |
+| `YOOKASSA_SECRET_KEY` | Секретный ключ тестового магазина. |
+| `YOOKASSA_PUBLIC_BASE_URL` | Подтверждённый публичный HTTPS origin стенда. |
+| `YOOKASSA_RETURN_URL` | HTTPS URL страницы SPA на том же origin, обычно корень. Приложение добавляет `payment_order`. |
+| `YOOKASSA_API_BASE_URL` | Официальный адрес `https://api.yookassa.ru`. Это значение по умолчанию, альтернативные адреса приложение отклоняет. |
+| `YOOKASSA_TIMEOUT`, `YOOKASSA_CONNECT_TIMEOUT` | Общий тайм-аут и тайм-аут подключения в секундах. По умолчанию 35 и 5. |
+
+Базовый Compose передаёт эти переменные контейнеру `php`. Запуски Artisan
+через `exec php` используют ту же конфигурацию. Храните секреты только в
+защищённой конфигурации стенда. Frontend получает только публичный
+`VITE_API_BASE_URL=/api`.
+
+URL для уведомлений регистрируется в кабинете тестового магазина по формуле
+`<YOOKASSA_PUBLIC_BASE_URL>/api/webhooks/yookassa`. Для этого URL отдельная
+env-переменная приложению не нужна. `YOOKASSA_RETURN_URL` используется для
+возврата браузера после оплаты.
+
+В GitLab CI тесты подставляют параметры тестового магазина из фикстур и
+перехватывают HTTP-вызовы через `Http::fake()` и `Http::preventStrayRequests()`.
+Реквизиты настоящего тестового магазина в CI для этих тестов не требуются.
+
+### Запуск стенда и webhook
+
+Из корня проекта используйте существующий Compose project. Последний env-файл
+переопределяет настройки PHP; настройки самого PostgreSQL остаются обычными.
+
+```bash
+sandbox_compose() {
+  docker compose -p pizza-backend --env-file .env --env-file .env.local --env-file .env.yookassa.local "$@"
+}
+sandbox_compose up -d --wait postgres
+sandbox_compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d pizza_yookassa'
+```
+
+```sql
+SELECT current_database(), current_user;
+SELECT gen_random_uuid() AS checkout_marker \gset
+SELECT format('COMMENT ON DATABASE %I IS %L', current_database(),
+              'pizza-yookassa-test:' || :'checkout_marker') \gexec
+\echo :checkout_marker
+\q
+```
+
+Запишите выведенный UUID в `YOOKASSA_TEST_DATABASE_MARKER` в
+`.env.yookassa.local`. Перед запуском PHP проверьте через приложение
+`current_database()=pizza_yookassa` и `current_user=pizza_yookassa`. Маркер
+проверяется на подключении записи и не служит доказательством физического
+разделения; изоляцию обеспечивают отдельные база, роль и права доступа.
+
+```bash
+sandbox_compose up -d --build --wait php
+sandbox_compose exec -T php composer install --no-interaction
+# Только для нового стенда с пустым APP_KEY
+sandbox_compose exec -T php php artisan key:generate
+sandbox_compose exec -T php php artisan migrate
+sandbox_compose up -d --wait nginx
+sandbox_compose exec -T php php artisan schedule:list
+(cd frontend && npm ci && VITE_API_BASE_URL=/api npm run build)
+```
+
+Публичный TLS-прокси раздаёт `frontend/dist/` с fallback на `index.html` и
+на том же origin проксирует `/api/` без удаления префикса в loopback-порт Nginx
+стенда. Задайте для него `NGINX_PORT` с loopback bind, передавайте исходный
+Host и `X-Forwarded-Proto: https`. Базовый Compose включает режим отладки.
+Ограничьте доступ к стенду тестировщиками на TLS-прокси, а точный публичный
+маршрут webhook оставьте доступным ЮKassa. Используйте отдельные тестовые
+товары и аккаунты. Создание тестовых товаров доступно через существующий admin API.
+
+Базовый Compose не запускает Scheduler и Worker автоматически. На время
+проверки держите следующие команды запущенными в двух терминалах с той же
+функцией `sandbox_compose`. В `schedule:list` должен быть `payments:sync`,
+а при проверке ожидающего платежа в выводе worker должна появиться задача
+`SyncYooKassaPayment`.
+
+```bash
+sandbox_compose exec -T php php artisan schedule:work
+sandbox_compose exec -T php php artisan queue:work database --queue=payments --timeout=55 --sleep=3 --tries=3
+```
+
+Маршрут из [routes/api.php](app/routes/api.php) — `POST /api/webhooks/yookassa`.
+В проектном [release runbook](docker/release/RUNBOOK.md) для этапа 12 указан
+`https://anyapizza.ru`. Для этого origin точный URL —
+`https://anyapizza.ru/api/webhooks/yookassa`. Используйте его только если
+оператор подтвердил, что этот hostname и TLS направлены именно на
+изолированный стенд. Активное назначение домена репозиторий не подтверждает.
+Если домен обслуживает рабочий магазин, уточните публичный HTTPS origin
+тестового стенда, задайте его в `YOOKASSA_PUBLIC_BASE_URL` и зарегистрируйте
+на этом origin тот же маршрут. В настройках HTTP-уведомлений тестового
+магазина включите `payment.succeeded`, `payment.canceled` и
+`payment.waiting_for_capture`. [Документация по входящим уведомлениям](https://yookassa.ru/developers/using-api/webhooks)
+
+Для локальной проверки доставки можно временно использовать HTTPS-туннель
+только к отдельному listener, который пропускает точный
+`POST /api/webhooks/yookassa`. На этом пути пустой JSON должен получить
+`400` от Laravel, GET — `405`, а запросы к остальным путям — `404`.
+Основной локальный HTTPS origin остаётся адресом возврата браузера.
+Регистрируйте временный URL только в тестовом магазине через «Интеграция →
+HTTP-уведомления». Платёжные ключи HTTP Basic Auth используются для сверки
+платежей. Настройка подписок с ними выполняется в кабинете. После проверки
+остановите туннель и отключите временный URL в тестовом магазине.
+
+### Проверка оплаты
+
+Используйте тестовые карты Mastercard из документации ЮKassa. Для них
+подходит будущий срок действия и произвольный CVC. Для сценариев с
+3-D Secure используйте код по правилам источника. Перед тестом сверьте
+актуальные данные. [Тестовые банковские карты ЮKassa](https://yookassa.ru/developers/payment-acceptance/testing-and-going-live/testing#test-bank-card)
+
+| Карта | Сценарий |
+| --- | --- |
+| `5555 5555 5555 4444` | Успешная оплата без 3-D Secure. |
+| `5555 5555 5555 4477` | Успешная оплата с 3-D Secure. |
+| `5555 5555 5555 4600` | Отмена с причиной `insufficient_funds`. |
+
+1. Войдите тестовым покупателем, наполните корзину и оформите онлайн-оплату.
+   Проверьте, что открылась страница ЮKassa и в кабинете выбран тестовый магазин.
+2. Оплатите картой для успешного сценария и вернитесь на сайт. Страница заказа
+   автоматически запрашивает актуальный статус у backend. Если позже нужно
+   обновить его, откройте «Мои заказы», обновите список и откройте заказ заново.
+   Сверьте номер заказа, сумму, статус Payment `succeeded` и статус Order `paid` через историю или
+   `GET /api/orders/{orderId}` от имени покупателя.
+3. В access log HTTPS-прокси проверьте фактический входящий POST от YooKassa
+   и ответ `200`. Для отдельной синтетической проверки идемпотентности можно
+   повторно вызвать обработчик с тем же `object.id` и событием
+   `payment.succeeded`; такой запрос не является уведомлением YooKassa.
+   Соединение заказа с платежом, `paid_at` и добавленные после checkout
+   товары должны сохраниться. Для диагностики и чтения БД используйте
+   [инструкцию ручной сверки](docker/release/RUNBOOK.md#сверка-зависших-тестовых-платежей-юkassa).
+
+   Введите подтверждённый HTTPS URL стенда и внешний ID уже успешного платежа
+   из тестового магазина. Следующая команда отправляет синтетический POST
+   только обработчику стенда; она не создаёт платеж и не подтверждает реальную
+   доставку YooKassa.
+
+   ```bash
+   read -r webhook_url
+   read -r provider_payment_id
+   curl --fail-with-body -sS -o /dev/null -w '%{http_code}\n' \
+     -H 'Content-Type: application/json' \
+     --data "{\"type\":\"notification\",\"event\":\"payment.succeeded\",\"object\":{\"id\":\"$provider_payment_id\"}}" \
+     "$webhook_url"
+   ```
+
+4. Для нового заказа используйте карту отмены. Дождитесь подтверждённого
+   `canceled`, затем нажмите «Оплатить заново». Заказ остаётся прежним,
+   создаётся одна новая попытка. Корзина для нового заказа проверяется отдельно.
+5. Timeout и HTTP 5xx воспроизводятся с HTTP-моками и тестовой PostgreSQL.
+   Выполните `docker compose exec -T php php vendor/bin/phpunit tests/Feature/Order/OnlineCheckoutTest.php --filter uncertain_checkout`
+   в обычном development-окружении с подготовленной PHPUnit-базой.
+   Тест проверяет сохранение корзины и повтор того же checkout с теми же
+   заказом, попыткой, UUID и телом запроса. На стенде при реальном сбое
+   используйте «Продолжить оплату» в заказе. При сообщении об ожидании
+   сверки используйте инструкцию оператора.
+6. Проверьте фоновую сверку отдельным платежом. В выделенном тестовом
+   магазине временно отключите уведомления о результате платежа. Создайте
+   новый заказ, оплатите его успешной тестовой картой и дождитесь выполнения
+   `payments:sync` и задачи `SyncYooKassaPayment` очередью `payments`.
+   Проверьте, что `payments.last_synced_at` обновилось, платёж перешёл в
+   `succeeded`, а заказ — в `paid`. Сверьте вывод worker и убедитесь по
+   журналу HTTPS-прокси, что для этой попытки webhook не обрабатывался.
+   После проверки восстановите подписки тестового магазина.
+
+### Результат текущей локальной проверки
+
+Успешные тестовые оплаты заказов №2 и №4 подтверждены статусом `succeeded`
+через API YooKassa и локальными статусами `paid` / `paid_at` в базе
+`pizza_yookassa`. Для заказа №4 предыдущая отменённая попытка сохранена.
+Фоновая синхронизация `payments:sync` также подтвердила и применила успешный
+статус. Фактическая доставка webhook от YooKassa не подтверждена; успешная
+синхронизация не является доказательством получения webhook.
 
 ## GitLab CI — этап 12.3, часть 1
 

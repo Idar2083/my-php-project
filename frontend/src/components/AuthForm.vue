@@ -28,8 +28,9 @@ async function submit() {
 }
 </script>
 <template>
-  <section class="panel narrow">
+  <section class="panel narrow auth-panel">
     <h1 tabindex="-1">{{ register ? 'Регистрация' : 'Вход' }}</h1>
+    <p v-if="!checkout" class="muted">{{ register ? 'Создайте аккаунт, чтобы оформлять заказы.' : 'Войдите, чтобы открыть корзину и историю заказов.' }}</p>
     <p v-if="checkout" role="status">Войдите или зарегистрируйтесь, чтобы оформить заказ. Товары останутся в корзине.</p>
     <RequestError :error="error" />
     <form @submit.prevent="submit" :aria-busy="busy">

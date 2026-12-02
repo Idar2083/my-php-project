@@ -57,6 +57,15 @@ export class FakeReleaseDriver extends FakeCoordinator {
     if (['volume', 'network'].includes(args[0])) return value.existing_resource ? 'pizza-backup-test_data' : ''
     if (args[0] === 'ps') return Object.values(value.containers).map(item => item.Id).join('\n')
     if (args[0] === 'compose') {
+      if (args.includes('run') && args.at(-1) === 'minio-init') {
+        this.hit('minio-app-identity')
+        value = this.read()
+        value.minio_identity_runs = (value.minio_identity_runs ?? 0) + 1
+        this.write(value)
+        this.hit('after-minio-app-identity')
+        if (value.minio_identity_exit) throw new Error('controlled MinIO identity failure')
+        return ''
+      }
       const name = args.at(-1), model = JSON.parse(fs.readFileSync(args[args.indexOf('-f') + 1], 'utf8'))
       this.hit('create:' + name); value = this.read()
       const config = model.services[name]
@@ -75,7 +84,7 @@ export class FakeReleaseDriver extends FakeCoordinator {
       this.hit('start:' + name); value = this.read()
       const item = value.containers[name]
       Object.assign(item.State, { Status: 'running', Running: true, StartedAt: 'started-' + item.Id })
-      item.State.Health.Status = value.unhealthy === name ? 'unhealthy' : 'healthy'
+      item.State.Health.Status = value.unhealthy === name && !item.Config.Labels['pizza.scheduler-healthcheck-repair'] ? 'unhealthy' : 'healthy'
       this.write(value);this.hit('after-start:' + name)
       return ''
     }
@@ -103,7 +112,8 @@ export class FakeReleaseDriver extends FakeCoordinator {
       this.hit('schema-status');return ''
     }
     if (args[0] === 'rm') {
-      this.hit('cleanup');value = this.read();delete value.containers[name];this.write(value);this.hit('after-cleanup');return ''
+      const action = name === 'report-scheduler' ? 'remove:report-scheduler' : 'cleanup'
+      this.hit(action);value = this.read();delete value.containers[name];this.write(value);this.hit('after-' + action);return ''
     }
     throw new Error('Unexpected fake Docker command')
   }
@@ -114,7 +124,7 @@ export function container(name, config = {}, index = 1) {
   if (name === 'postgres') env.push('POSTGRES_DB=pizza', 'POSTGRES_USER=pizza', 'POSTGRES_PASSWORD=' + String(config.environment?.DB_PASSWORD || 'public-fixture').replaceAll('$$', '$'))
   return { Id: index.toString(16).padStart(64, '0'), Image: 'sha256:' + 'e'.repeat(64), RestartCount: 0,
     Config: { Labels: { 'com.docker.compose.project': 'pizza-backup-test', 'com.docker.compose.service': name },
-      Env: env, Cmd: config.command || ['default'], Entrypoint: config.entrypoint || ['default'], Healthcheck: { Test: config.healthcheck?.test || ['CMD', 'true'] } },
+      Env: env, Cmd: config.command || ['default'], Entrypoint: config.entrypoint || ['default'], Healthcheck: { Test: config.healthcheck?.test?.map(value => value.replaceAll('$$', '$')) || ['CMD', 'true'] } },
     HostConfig: {}, Mounts: [], NetworkSettings: { Networks: { 'pizza-backup-test_default': { NetworkID: 'fixture-network' } } },
     State: { Running: true, Status: 'running', StartedAt: 'initial', ExitCode: 0, OOMKilled: false, Paused: false, Restarting: false, Dead: false, Health: { Status: 'healthy' } } }
 }

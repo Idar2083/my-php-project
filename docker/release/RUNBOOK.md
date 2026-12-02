@@ -9,7 +9,7 @@
 ### Граница разрешения перед первым production tag
 
 `deploy-tools/` — серверный установочный каталог, а не каталог checkout.
-Его исходники находятся в `docker/release/`; точный комплект пяти файлов указан
+Его исходники находятся в `docker/release/`; точный комплект шести файлов указан
 ниже в разделе подготовки VPS. Перед первым тегом сверить SHA-256 каждого
 серверного файла с выбранным локальным коммитом. Не копировать весь каталог
 `docker/release/` поверх существующих серверных файлов.
@@ -139,9 +139,18 @@ DEPLOY_ROOT/
     backups/
 ```
 
-На VPS из заранее просмотренного коммита установить **пять доверенных файлов**
-в `DEPLOY_ROOT/deploy-tools/`: `deploy-server.sh`, `deploy-server.mjs`,
-`deploy-bundle.mjs`, `manifest.mjs`, `published-manifest.mjs` из `docker/release/`.
+Соберите серверный комплект из чистого checkout проверенного коммита.
+Укажите в `DEPLOY_TOOLS_ARCHIVE` абсолютный путь к новому локальному архиву.
+
+~~~sh
+tar -C docker/release -cf "${DEPLOY_TOOLS_ARCHIVE:?Set a new absolute archive path}" \
+  deploy-server.sh deploy-server.mjs deploy-bundle.mjs manifest.mjs \
+  published-manifest.mjs image-diagnostics.mjs
+~~~
+
+Все шесть файлов устанавливаются вместе в `DEPLOY_ROOT/deploy-tools/`.
+GitLab публикует образы и release manifest. Bundle кандидата отправляется по
+SSH отдельно и серверный комплект не заменяет.
 Адаптер не загружается и не запускается из непроверенного stdin. Обновлять эти
 файлы отдельно после review, совместимым комплектом; смена протокола требует
 обновления адаптера до следующего тега. Скрипты запускаются через sh/node,
@@ -152,6 +161,78 @@ executable bit не требуется. Не разрешать посторон
 `[image-acquisition]` из того же проверенного набора. CI передаёт только этап,
 имя сервиса, доступный код выхода Docker и фиксированную категорию ошибки.
 Обновление кандидата само по себе не обновляет установленные `deploy-tools`.
+
+Для идентификации установленного комплекта сравнивайте SHA-256 всех его файлов
+с одним проверенным исходным комплектом и записывайте исходный Git SHA в
+операторском журнале. Сверяйте дополнительные модули, если инструменты их
+импортируют. Поддержка старого формата bundle проверяется отдельно от поддержки
+новых диагностических строк в CI. Серверный валидатор принимает базовый набор
+файлов и тот же набор с `docker/release/image-diagnostics.mjs`. Контрольные
+суммы каждого файла и привязка к тегу, SHA и pipeline обязательны в обоих случаях.
+
+CI и ручные команды `release.sh continue` и `release.sh repair-scheduler-healthcheck`
+передают фиксированную строку `[coordinator] stage=post-commit-finalization`, если
+current уже зафиксирован, а очистка или запись receipt завершилась ошибкой.
+Команды возвращают ошибку без исходного вывода Docker. При ошибочном либо
+прерванном SSH-ответе сверяйте current, revision, operation и
+receipt с identity исходного кандидата до следующего действия. В частности,
+успех повторного чтения state после разрыва SSH не заменяет проверку receipt
+и health. Для уже зафиксированного кандидата продолжение тем же комплектом и
+той же identity повторно проверяет health и завершает финализацию без
+повторной миграции. Для `starting` ниже описан отдельный узкий сценарий.
+
+Для проверки расширенного формата используйте две локальные копии проверенных
+исходников. В первой нужны установленные `deploy-server.mjs`, `deploy-bundle.mjs`,
+`manifest.mjs`, `published-manifest.mjs`, `image-diagnostics.mjs` и любые
+дополнительные относительные импорты этих файлов. Во второй нужен полный
+исходный набор базового bundle. Его состав для этого валидатора можно
+получить без чтения production-конфигурации:
+
+~~~sh
+node --input-type=module -e 'import {bundleFiles} from "./docker/release/deploy-bundle.mjs"; console.log(bundleFiles.join("\n"))'
+~~~
+
+Сверьте обе копии с известными хешами и просмотрите исходники перед запуском
+теста, так как Node выполняет код верхнего уровня при импорте. В качестве
+исходников bundle можно использовать базовый `v1.0.13`. Тест берёт подлинный
+`image-diagnostics.mjs` из копии установленных инструментов и собирает
+расширенный вариант локально. По SSH копируйте только исходники, без `.env`,
+`runtime.env`, журналов и backup settings.
+
+Пример копирования для Bash с уже настроенным SSH-доступом. Замените
+`bundle_name` именем проверенного bundle перед выполнением.
+Команды только читают исходники на VPS и записывают локальную копию.
+
+~~~bash
+(
+  set -euo pipefail
+  umask 077
+  bundle_name='vX.Y.Z-PIPELINE'
+  [[ $bundle_name =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]]
+  evidence=$(mktemp -d)
+  mkdir "$evidence/tools" "$evidence/bundle"
+  host=deploy@tsimib20.fvds.ru
+  for f in deploy-server.mjs deploy-bundle.mjs manifest.mjs published-manifest.mjs image-diagnostics.mjs; do
+    scp -B -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+      "$host:/srv/pizza/deploy-tools/$f" "$evidence/tools/"
+  done
+  inventory=$(node --input-type=module -e 'import {bundleFiles} from "./docker/release/deploy-bundle.mjs"; console.log(bundleFiles.join("\n"))')
+  while IFS= read -r f; do
+    mkdir -p "$(dirname "$evidence/bundle/$f")"
+    scp -B -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+      "$host:/srv/pizza/releases/$bundle_name/$f" "$evidence/bundle/$f"
+  done <<< "$inventory"
+  printf '%s\n' "$evidence"
+)
+~~~
+
+~~~sh
+RELEASE_EXTENDED_TOOLS_DIR=/absolute/path/to/reviewed-tools \
+RELEASE_EXTENDED_BUNDLE_DIR=/absolute/path/to/reviewed-extended-bundle \
+node --test --test-name-pattern='reviewed extended bundle' docker/release/deploy-ssh.test.mjs
+~~~
+
+Пропуск этого теста означает, что расширенный комплект ещё не проверен.
 
 До первого bootstrap подготовить `shared/runtime.env` (0600) с **полной** конфигурацией Compose:
 параметры из существующего корневого `.env`, NGINX_PORT, APP_URL, постоянные APP_KEY и
@@ -185,6 +266,28 @@ bundle/.env и загружает runtime.env через `--env-file`; пере�
 из shell исключены. Production Compose передаёт настройки Laravel через
 container environment, поэтому отдельный `app/.env` в production не нужен.
 Не хранить production-секреты в отслеживаемом корневом `.env`.
+
+Для существующего `runtime.env`, созданного до выделения MinIO application identity,
+после установки отдельно проверенного `create-runtime.mjs` дополнить файл без вывода
+значений:
+
+```sh
+node /srv/pizza/deploy-tools/create-runtime.mjs ensure-minio-app-credentials /srv/pizza/shared
+stat -c '%a %U:%G %n' /srv/pizza/shared/runtime.env
+```
+
+Команда атомарно добавляет только случайные `MINIO_APP_USER` и
+`MINIO_APP_PASSWORD`, если обе переменные отсутствуют. Она не запускает Docker и не
+обращается к MinIO. При наличии только одной переменной или небезопасных правах
+команда отказывает без изменения файла. Не редактировать и не печатать runtime.env.
+Если credentials уже записаны, но не соответствуют пользователю MinIO, provisioning
+завершается отказом до запуска PHP; автоматической смены пароля нет. Ротацию нужно
+проводить отдельной согласованной операцией, синхронно обновив закрытый runtime.env
+и MinIO identity, не раскрывая значения в журнале.
+Само создание MinIO identity и применение policy выполняет release coordinator:
+после запуска MinIO, до PHP, он запускает `minio-init` одноразовым Compose run.
+Повтор release безопасно применяет ту же policy; существующего пользователя и его
+пароля init не изменяет, отсутствующего создаёт из закрытого runtime.env.
 
 Для первого закрытого запуска установить отдельно просмотренный
 `docker/release/create-runtime.mjs` в `/srv/pizza/deploy-tools/` и выполнить
@@ -233,7 +336,9 @@ symlink или небезопасные права отклоняет. Суще�
 | `REDIS_PASSWORD` | Один пароль для Redis, Laravel и migration isolation lock; host/port фиксированы Compose как `redis:6379` |
 | `PRODUCTS_CACHE_TTL` | `3600`; основной cache остаётся database, только migration использует Redis |
 | `RABBITMQ_USER`, `RABBITMQ_PASSWORD` | Compose передаёт те же credentials RabbitMQ и Laravel; host `rabbitmq`, port `5672`, vhost `/`, topology использует application defaults |
-| `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `MINIO_BUCKET` | Compose автоматически задаёт Laravel `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_BUCKET` из этих значений; отдельно AWS credentials не задавать |
+| `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | Только MinIO server и одноразовый `minio-init`; не передаются PHP-FPM, Scheduler или workers |
+| `MINIO_APP_USER`, `MINIO_APP_PASSWORD` | Случайные credentials app identity; Compose задаёт их как `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` только PHP-FPM и report-worker |
+| `MINIO_BUCKET` | Bucket для отчётов и изображений; создаётся инфраструктурным `minio-init` |
 | `MINIO_IMAGE`, `MINIO_MC_IMAGE` | Для production — согласованные ссылки по digest. При отсутствии переменных Compose использует локальные теги community-образов. |
 | `POSTGRES_PORT`, `REDIS_PORT`, `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT`, `MINIO_PORT`, `MINIO_CONSOLE_PORT` | Только interpolation базового dev Compose; production удаляет все эти port mappings |
 
@@ -243,6 +348,17 @@ Compose фиксирует `APP_ENV=production`, `APP_DEBUG=false`, `LOG_CHANNEL
 внешняя почта сейчас не настроена. PHP/nginx images приходят исключительно из
 manifest. Production override отклоняет пустые обязательные параметры.
 Bootstrap дополнительно сверяет DB_* с POSTGRES_* до создания ресурсов.
+
+`minio-init` на каждом обычном `continue` вызывается coordinator до старта PHP.
+Он динамически строит policy для заданного `MINIO_BUCKET`: ListBucket только с
+`reports/` и `product-images/`; Get/Put/AbortMultipartUpload только внутри этих
+префиксов; DeleteObject только для `product-images/*`. Он создаёт bucket, обновляет
+одноимённую policy и прикрепляет её app identity. Root credentials доступны только
+MinIO и этому одноразовому инфраструктурному контейнеру; PHP-FPM и report-worker
+получают app credentials, Scheduler и outbox-worker S3 credentials не получают.
+Операция сохраняет intent/completion receipt без значений credentials и завершается
+до запуска приложения. Повтор после прерывания повторно применяет policy и создание
+пользователя, если его нет; объекты не изменяются.
 
 Для проверки реального runtime использовать coordinator check (после появления
 state) либо `docker compose ... config --quiet`; никогда не печатать `config`,
@@ -994,6 +1110,37 @@ MinIO проверяется тем же локальным image ID
 переноса в другую MinIO-версию/topology. Поздний отказ запуска/rollback может оставить
 часть готовых сервисов работающей; операция не транзакционна.
 
+## Продолжение после повреждённого healthcheck Scheduler
+
+Только для failed launch в фазе `starting` после завершённой миграции,
+до начала запуска ingress. Сначала подтвердите identity исходной операции,
+неуспешный healthcheck и отсутствие параллельных операций, включая прямые
+Docker-команды. Используйте отдельно установленный и проверенный комплект
+release tooling с командой ниже и **исходные** bundle, manifest, runtime и
+backup settings незавершённого релиза. Подстановка нового manifest блокируется.
+
+```sh
+sh "$REVIEWED_TOOLS/release.sh" repair-scheduler-healthcheck "$STATE_DIRECTORY" \
+  "$RELEASE_MANIFEST" "$COMPOSE_BUNDLE" "$RUNTIME_ENV" "$BACKUP_CONFIG" "$BACKUP_ROOT"
+sh "$REVIEWED_TOOLS/release.sh" status "$STATE_DIRECTORY"
+```
+
+Команда проверяет сохранённый план и migration receipt. Она принимает только
+точный повреждённый PHP healthcheck Scheduler с пропавшими переменными.
+Затем она записывает отдельный intent, заменяет только контейнер Scheduler
+тем же образом и настройками с исправленным healthcheck и продолжает
+штатные проверки и запуск. Исходные plan, compose и receipts сохраняются.
+Миграция повторно не запускается, snapshot не восстанавливается, брокер и
+очереди не меняются. Файлы compose, включая отдельную модель исправления,
+содержат runtime-конфигурацию и предназначены для закрытого журнала.
+
+После прерывания повторяйте только эту команду с теми же аргументами, если
+подтверждено прежнее состояние операции или её завершение. При отказе
+из-за изменённого плана, контейнера или runtime сохраните evidence и
+остановитесь. Новый релиз допускается после `release_succeeded`, `idle` и
+проверки ожидаемого current. Результат завершённой команды относится к
+исходному релизу, а следующий выпуск использует исправленный Compose.
+
 ## Snapshot recovery после возможного изменения схемы
 
 Это **явная операция с потерей изменений после backup**, а не автоматический
@@ -1176,3 +1323,233 @@ Registry authentication и доступность digest-образов, secrets
 Нужны репетиция полного upgrade/recovery на репрезентативных данных, контроль
 ролей/ACL и offsite encrypted backups, retention и измеренные RPO/RTO. Не выполнять
 первый restore drill на единственной рабочей копии данных.
+
+
+## Сверка зависших тестовых платежей ЮKassa
+
+Команда сверки доступна в режиме `YOOKASSA_MODE=test` в изолированном
+локальном окружении, разрешённом для тестовых платежей, и в PHPUnit. Текущий
+контур принимает только тестовые платежи. При обращении о платеже в рабочем
+окружении передайте инцидент ответственному за платежи.
+
+Для локальной оплаты используйте отдельную PostgreSQL-базу и отдельную роль.
+Владелец тестовой базы устанавливает комментарий
+`COMMENT ON DATABASE "<имя тестовой БД>" IS 'pizza-yookassa-test:<UUID>'`.
+Передайте тот же UUID в `YOOKASSA_TEST_DATABASE_MARKER` вместе с явным
+`YOOKASSA_ISOLATED_TEST_ENVIRONMENT=true`. Проверяется комментарий реально
+подключённой базы на соединении записи. Проверка требует одного соединения
+для чтения и записи. Метка подтверждает разрешение владельца БД. При
+клонировании базы проверьте комментарий и доступы до включения платежей.
+В рабочей БД такую метку устанавливать нельзя.
+
+### Как найти попытку
+
+Используйте интерфейс администрирования или чтение базы через учётную запись
+только для чтения. По номеру заказа подставьте параметр `:order_id` в запрос
+и выберите конкретную строку `payments.id`. Один заказ может иметь несколько
+попыток. Сверьте сумму, валюту и внешний идентификатор с обращением.
+
+```sql
+SELECT p.id, p.order_id, p.status, p.test, p.amount, p.currency,
+       p.provider_payment_id, p.created_at, p.first_submitted_at,
+       p.submission_locked_until, p.last_synced_at, p.next_sync_at,
+       p.sync_queued_at, p.sync_stopped_at, p.sync_stop_reason, p.sync_stop_error,
+       o.status AS order_status, o.paid_at
+FROM payments p
+JOIN orders o ON o.id = p.order_id
+WHERE p.order_id = :order_id AND o.requires_online_payment
+ORDER BY p.id;
+```
+
+- `pending` с пустым `first_submitted_at` означает, что запись о начале отправки
+  отсутствует. Через 24 часа и 2 минуты от создания планировщик отмечает
+  такую попытку как `missing_first_submitted_at`, если срок блокировки
+  отправки истёк. Время создания используется для отбора на проверку.
+- `pending` с заполненным `sync_stopped_at` требует ручной сверки.
+  `retries_exhausted` означает исчерпание попыток фоновой задачи, а
+  `sync_stop_error` содержит безопасный код ошибки или тип исключения.
+  `polling_window_elapsed` означает окончание семидневного окна опроса.
+  `candidate_missing`, `multiple_candidates`, `search_incomplete`,
+  `provider_state_unverified` и `insufficient_attempt_data` указывают,
+  почему автоматическая проверка не смогла продолжить работу.
+  У остановок, записанных до добавления диагностики, причина может быть
+  пустой. Если журнал сохранился, ищите событие
+  `YooKassa payment needs manual review.` по `payment_id`.
+- Если `pending` долго остаётся в очереди или `next_sync_at` давно прошло,
+  проверьте состояние Scheduler и Worker по инструкции ниже.
+
+Изменения `orders.status`, `payments.status` или `paid_at` через SQL обходят
+проверку ответа провайдера, блокировки и единое обновление заказа и платежа.
+Используйте подтверждённый снимок провайдера через штатную сверку. Сохраняйте
+в инциденте номер попытки, номер заказа, наблюдаемые статусы и коды ошибок.
+Тело запроса, URL подтверждения и данные доступа для этого не нужны.
+
+### Как запустить сверку
+
+Из запущенного локального Compose-окружения, подставив локальный `payments.id`:
+
+```bash
+docker compose exec -T -w /var/www/app php php artisan payments:reconcile <payment_id>
+```
+
+При известном внешнем ID команда делает GET платежа. При неизвестном
+использует ограниченный поиск по времени первой отправки после окончания
+окна поиска. Совпадение требует UUID попытки и обоих локальных ID. Даже для
+единственного кандидата команда повторно проверяет ответ отдельного GET,
+включая сумму, валюту, тестовый режим и магазин. Команда использует только
+GET-запросы. Признак остановки сохраняется после сверки.
+
+| Результат | Действие |
+| --- | --- |
+| `succeeded` | Проверьте подтверждённую тестовую оплату в админке. Исполнение тестового заказа заблокировано. Повтор сверки сохраняет исходный `paid_at`. Если оплаченный заказ отменён, передайте ответственному за платежи для решения по заказу и возврату. |
+| `pending` | Платёж пока ожидает завершения. Сюда входит `waiting_for_capture`. Проверьте статус в кабинете тестового магазина и повторите сверку после изменения состояния. Для остановленной попытки фоновый опрос остаётся остановленным. Если ожидание продолжается или нужна обработка захвата, эскалируйте ответственному за платежи. |
+| `canceled` | Зафиксируйте отмену попытки. Если заказ ещё доступен к оплате, покупатель может использовать штатный повтор оплаты для отменённой попытки. Команда сверки платёж не создаёт. |
+| `provider_payment_not_found` | Проверьте магазин и внешний ID в кабинете. При поиске по списку код означает отсутствие совпадения в ограниченном окне. Передайте инцидент ответственному за платежи, если списание возможно или данные расходятся. |
+| `manual_review_required: multiple_candidates` или `search_incomplete` | Поиск не доказал единственность. Передайте инцидент ответственному за платежи с идентификаторами кандидатов из кабинета и номером локальной попытки. |
+| `manual_review_required: missing_first_submitted_at` или `insufficient_attempt_data` | Не хватает подтверждённых данных. Передайте инцидент ответственному за платежи. Известный ID без времени отправки допускает GET, но проверка состояния завершится `provider_state_unverified`. |
+| `manual_review_required: provider_state_unverified` | Сверка не прошла обязательные проверки или статус провайдера расходится с терминальным локальным статусом. Состояние платежа и заказа требует расследования. |
+| `manual_review_required: deferred` | Дождитесь окончания активной отправки или, для неизвестного ID, окна в 24 часа и 2 минуты от начала первой отправки. Затем повторите команду. |
+| `manual_review_required: test_environment_required` | Проверьте, что выбрано разрешённое тестовое окружение. |
+| `provider_error: <код>` или `database_error` | При временном сбое повторите сверку после восстановления. Ошибку конфигурации, повторяющийся отказ, некорректный ответ или ошибку базы передайте разработчику. |
+| `local_payment_not_found` или `invalid_payment_id` | Уточните локальный целочисленный ID тестовой попытки онлайн-заказа и окружение. |
+
+Код выхода 0 соответствует `succeeded`, `pending` и `canceled`. Код 2
+означает некорректный ID, код 1 — остальные результаты, требующие действий.
+
+Для старых платежей без корректного `metadata.attempt_id` в ЮKassa совпадение
+по числовым ID, сумме или времени не разрешает привязку. Сохраните записи
+как есть и передайте инцидент ответственному за платежи для сверки по данным
+кабинета и разработки решения. Не выставляйте `first_submitted_at` задним
+числом и не подставляйте внешний ID через SQL.
+
+### Проверка Scheduler и Worker без записи данных
+
+С теми же параметрами Compose, которые использует текущий релиз, проверьте
+`docker compose ps report-scheduler` и последние журналы
+`docker compose logs --tail 100 report-scheduler`. Healthcheck проверяет PID 1
+`scheduler.php` и наличие дочернего `queue:work --queue=payments`.
+Проверьте расписание командой
+`docker compose exec -T report-scheduler php /var/www/app/artisan schedule:list`.
+В базе через учётную запись только для чтения сравните длину и возраст
+имеющейся очереди `jobs` с `queue = 'payments'` и проверьте число записей
+`failed_jobs` по той же очереди. Существующий backlog и повторяющиеся ошибки
+требуют эскалации. При пустой очереди эти проверки подтверждают наличие
+процессов и расписания. Проверку выполнения реальной задачи можно провести
+только на уже поступивших задачах. Для диагностики не запускайте
+`schedule:run`, `payments:sync`, дополнительный воркер или `queue:retry`.
+
+### Восстановление после остановки Worker
+
+На изолированном стенде после устранения причины остановки восстановите
+штатный процесс из раздела тестовой оплаты README. Job, зарезервированная
+в момент аварии, снова доступна через `database.retry_after` (по умолчанию
+90 секунд от резерва). Тайм-аут job составляет 55 секунд, а блокировка
+сверки попытки длится 75 секунд. Следите за обработкой одной существующей
+задачи и изменениями `last_synced_at` и `sync_queued_at`. Если job потеряна,
+планировщик может перевыдать резерв через 24 часа, при наличии места в очереди.
+Job со старым резервом пропускает сверку. Для срочной сверки отдельной
+попытки используйте `payments:reconcile` после окончания активной отправки.
+Если GET подтверждает только `pending`, оставьте попытку для дальнейшей
+сверки. Для остановок по неоднозначному поиску используйте таблицу решений
+выше. Ручное изменение резервов и массовый `queue:retry` для этого не нужны.
+
+## Приёмка платежей после deployment
+
+Выполните с параметрами Compose **текущего production-релиза**. Сверьте
+наблюдения с ожидаемым SHA и pipeline нового deployment. Предыдущий
+ориентир оператора — `a7fa412e`, pipeline `3139279601`.
+
+1. В выводе `sh docker/release/release.sh status "$STATE_DIRECTORY"`
+   сверьте SHA, pipeline, состояние `idle` и успешный release receipt.
+   Команда `docker compose exec -T php php /var/www/app/artisan migrate:status`
+   должна показать `2026_11_29_000004_mark_test_orders` как выполненную.
+2. Из PHP-контейнера выведите только эффективное окружение приложения, режим
+   и признаки наличия настроек. Используйте этот же запрос в Scheduler, если
+   конфигурации ролей расходятся. Для `APP_ENV=production` результат
+   `test_checkout_allowed` должен быть `false`, включая случай, когда
+   эффективный режим равен `test`.
+
+   ```sh
+   docker compose exec -T -w /var/www/app php php <<'PHP'
+   <?php
+   require 'vendor/autoload.php';
+   $app = require 'bootstrap/app.php';
+   $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+   $mode = config('yookassa.mode');
+   $result = [
+       'production_environment' => $app->environment('production'),
+       'mode' => in_array($mode, ['disabled', 'test', 'live'], true) ? $mode : 'unknown',
+       'test_checkout_allowed' => App\Modules\Order\Domain\TestPaymentEnvironment::allowsTestPayments(),
+   ];
+   foreach (['shop_id', 'secret_key', 'public_base_url', 'return_url', 'api_base_url',
+       'timeout', 'connect_timeout', 'test_database_marker', 'isolated_test_environment'] as $key) {
+       $value = config('yookassa.' . $key);
+       $result[$key . '_configured'] = $value !== null && $value !== '';
+   }
+   echo json_encode($result, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT), PHP_EOL;
+   PHP
+   ```
+3. Выполните GET с проверкой TLS и без вывода тела. Ожидается `405`,
+   а заголовок `Allow` должен содержать `POST`. Это проверка публичного
+   маршрута. Подтверждение доставки берите из уже поступивших POST.
+
+   ```sh
+   curl -sS --max-time 10 -o /dev/null -D - \
+     https://anyapizza.ru/api/webhooks/yookassa | awk 'tolower($0) ~ /^(http\/|allow:)/'
+   ```
+4. Для Scheduler сопоставьте `schedule:list` с меткой фактического запуска
+   `payments:sync` за полную наблюдаемую минуту в журнале `report-scheduler`.
+   В режиме `disabled` ожидается пропуск по условию. В режиме `test` при
+   `APP_ENV=production` сама команда завершится без подбора платежей.
+5. Для Worker проверьте наличие дочернего процесса очереди `payments` и
+   по существующей безопасной тестовой job сопоставьте начало и завершение,
+   уменьшение очереди и итог сверки. При пустой очереди или при
+   заблокированной тестовой сверке отметьте обработку платежа как
+   неподтверждённую. Используйте изолированный стенд для проверки GET.
+6. Из read-only подключения выполните агрегаты ниже. Сравните два
+   наблюдения и отдельно проверьте старые резервы и рост `failed_jobs`.
+
+   ```sql
+   SELECT count(*) AS queued,
+          count(reserved_at) AS reserved,
+          to_timestamp(min(created_at)) AS oldest_job,
+          to_timestamp(min(reserved_at)) AS oldest_reservation
+   FROM jobs WHERE queue = 'payments';
+   SELECT count(*) AS failed, max(failed_at) AS last_failure
+   FROM failed_jobs WHERE queue = 'payments';
+   ```
+7. Для повторной доставки используйте только уже имеющиеся записи
+   HTTPS-прокси и кабинета тестового магазина. Сверьте несколько входящих
+   POST и ответы `200` для одного события. По конкретному заказу сравните
+   `paid_at`, число `succeeded`, количество попыток и внешний ID с ранее
+   сохранённым наблюдением через запрос из раздела «Как найти попытку».
+   При отсутствии исторических данных оставьте проверку открытой.
+8. Просматривайте отфильтрованные события по времени, HTTP-статусу, имени
+   команды или job и коду ошибки. Поля `Authorization`, cookies, JWT,
+   credentials, тела платежей, URL подтверждения, `jobs.payload`,
+   `failed_jobs.payload` и `failed_jobs.exception` исключите из выгрузок.
+9. Снимите распределение зависших попыток. Для конкретной строки используйте
+   read-only запрос по номеру заказа из раздела сверки.
+
+   ```sql
+   SELECT p.sync_stop_reason, count(*) AS attempts,
+          count(*) FILTER (WHERE p.first_submitted_at IS NULL) AS unsubmitted,
+          count(*) FILTER (WHERE p.sync_queued_at <= now() - interval '24 hours') AS stale_reservations,
+          min(p.created_at) AS oldest_attempt
+   FROM payments p JOIN orders o ON o.id = p.order_id
+   WHERE p.status = 'pending' AND p.test AND o.test_order
+   GROUP BY p.sync_stop_reason ORDER BY p.sync_stop_reason;
+   ```
+
+### Отдельный сквозной тест на изолированном стенде
+
+После явного запуска оператором используйте отдельную БД, тестовый аккаунт
+и тестовый магазин из [инструкции README](../../README.md#тестовая-оплата-через-юkassa-этап-13).
+Оформите заказ и оплатите успешной тестовой картой. Сверьте возврат в SPA,
+исходящий GET, входящий webhook и состояния `succeeded` / `paid`.
+Повторите доставку того же события на стенде и проверьте один успешный платёж,
+неизменившиеся UUID попытки и `paid_at`. Попытка перевести заказ в сборку
+должна быть отклонена. В отдельном заказе пройдите отказ или отмену платежа,
+затем повторите оплату. Должны сохраниться тот же заказ, отменённая попытка
+и ровно одна новая попытка. Отдельно проверьте обработку существующей задачи
+Worker по GET, когда webhook для выбранной попытки ещё отсутствует.

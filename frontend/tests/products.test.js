@@ -31,6 +31,18 @@ describe('catalog API', () => {
     })
   })
 
+  it('accepts distinct nullable volume, food mass, and image URL fields', () => {
+    const response = {
+      ...product,
+      weight_g: null,
+      volume_ml: 330,
+      image_url: '/api/products/7/image',
+    }
+    expect(parseProductPage(productPage([response])).products[0]).toEqual(response)
+    expect(() => parseProductPage(productPage([{ ...response, volume_ml: '330' }]))).toThrow('Некорректный ответ каталога')
+    expect(parseProductPage(productPage([{ ...response, weight: null }])).products[0].weight).toBeNull()
+  })
+
   it('accepts empty data and nullable descriptions', () => {
     expect(parseProductPage(productPage([])).products).toEqual([])
     expect(parseProductPage(productPage([{ ...product, description: null }])).products[0].description).toBeNull()

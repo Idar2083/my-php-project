@@ -24,6 +24,14 @@ class ProductResource extends JsonResource
             'category' => $this->category,
             'description' => $this->description,
             'weight' => $this->weight,
+            'weight_g' => $this->weight_g,
+            'volume_ml' => $this->volume_ml,
+            'image_url' => $this->image_path === null
+                ? null
+                : rtrim((string) config('app.url'), '/') . route('products.image', [
+                    'product' => $this->id,
+                    'version' => substr(hash('sha256', $this->image_path), 0, 16),
+                ], absolute: false),
         ];
     }
 }

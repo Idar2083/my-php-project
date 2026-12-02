@@ -36,6 +36,7 @@ final class ReportOrderItemQuery implements ReportOrderItemReader
                 'order_items.quantity',
                 'orders.user_id',
             ])
+            ->where('orders.test_order', false)
             ->whereIn(
                 'orders.status',
                 [

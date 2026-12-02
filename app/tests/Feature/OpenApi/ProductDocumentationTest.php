@@ -69,6 +69,9 @@ final class ProductDocumentationTest extends TestCase
         $schemas = $document['components']['schemas'];
         $this->assertTrue($schemas['Product']['properties']['description']['nullable']);
         $this->assertSame('string', $schemas['Product']['properties']['weight']['type']);
+        $this->assertTrue($schemas['Product']['properties']['weight']['nullable']);
+        $this->assertSame('integer', $schemas['Product']['properties']['volume_ml']['type']);
+        $this->assertSame('string', $schemas['Product']['properties']['image_url']['type']);
         $this->assertSame('number', $schemas['Product']['properties']['price']['type']);
         $this->assertNotContains('page', $schemas['ProductPaginationLink']['required']);
     }

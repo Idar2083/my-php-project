@@ -42,10 +42,31 @@ if ($mode === 'task') {
     gate();
     exit(0);
 }
+if ($mode === 'payment-worker') {
+    pcntl_async_signals(true);
+    pcntl_signal(SIGTERM, static function (): never {
+        record('WORKER_STOPPED');
+        exit(0);
+    });
+    record('WORKER_READY ' . getmypid());
+    while (true) {
+        usleep(20_000);
+    }
+}
 if (str_starts_with($mode, 'scheduler')) {
     require $argv[4] ?? __DIR__ . '/../php/scheduler.php';
     record('PARENT ' . getmypid());
-    exit(runScheduler([PHP_BINARY, __FILE__, $mode === 'scheduler-failure' ? 'failure' : 'scheduled', $directory], (int) ($argv[3] ?? 60), $mode !== 'scheduler-idle'));
+    $worker = match ($mode) {
+        'scheduler-payment-worker' => [PHP_BINARY, __FILE__, 'payment-worker', $directory],
+        'scheduler-payment-worker-failure' => [PHP_BINARY, __FILE__, 'failure', $directory],
+        default => null,
+    };
+    exit(runScheduler(
+        [PHP_BINARY, __FILE__, $mode === 'scheduler-failure' ? 'failure' : 'scheduled', $directory],
+        (int) ($argv[3] ?? 60),
+        $mode !== 'scheduler-idle' && $worker === null,
+        $worker,
+    ));
 }
 if ($mode === 'failure') {
     exit(7);

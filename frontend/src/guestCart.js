@@ -1,7 +1,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { changeKey, legacyKey, openGuestCart, transact } from './guestCartStorage.js'
+import { cartExceedsLimits, limitMessage, remainingQuantity } from './cartLimits.js'
 
-const limits = { pizza: 10, drink: 20 }
 const empty = () => ({ items: [], revision: 0, attempt: null })
 const importWindow = 60000
 
@@ -13,8 +13,7 @@ function legacyItems(raw) {
     const { product, quantity } = row ?? {}
     if (!Number.isSafeInteger(product?.id) || product.id < 1 || seen.has(product.id) ||
       typeof product.name !== 'string' || !Number.isFinite(product.price) || product.price < 0 ||
-      !Object.hasOwn(limits, product.category) || !Number.isSafeInteger(quantity) ||
-      quantity < 1 || quantity > limits[product.category]) return false
+      typeof product.category !== 'string' || !Number.isSafeInteger(quantity) || quantity < 1) return false
     seen.add(product.id)
     return true
   }).map(({ product, quantity }) => ({ id: product.id, product, quantity, revision: 0 }))
@@ -24,7 +23,9 @@ export function useGuestCart() {
   const snapshot = ref(empty())
   const items = computed(() => snapshot.value.items)
   const count = computed(() => items.value.reduce((sum, item) => sum + item.quantity, 0))
-  const warning = ref('')
+  const storageWarning = ref('')
+  const warning = computed(() => [storageWarning.value, cartExceedsLimits(items.value) &&
+    'В сохранённой корзине превышен лимит. Уменьшите количество или удалите лишние позиции.'].filter(Boolean).join(' '))
   let database
   let temporary
   let disposed = false
@@ -55,7 +56,7 @@ export function useGuestCart() {
       try {
         if (importedLegacy && localStorage.getItem(legacyKey) === raw) localStorage.removeItem(legacyKey)
         else if (localStorage.getItem(legacyKey) !== null) {
-          warning.value = 'Есть сохранённые данные старой версии. Обновите другие вкладки. Исходные данные сохранены.'
+          storageWarning.value = 'Есть сохранённые данные старой версии. Обновите другие вкладки. Исходные данные сохранены.'
         }
       } catch { /* The original remains available. */ }
     } catch {
@@ -66,7 +67,7 @@ export function useGuestCart() {
         try { temporary.items = legacyItems(raw) } catch { /* Preserve the original for recovery. */ }
       }
       apply(temporary)
-      warning.value = 'Хранилище недоступно. Изменения корзины действуют только в этой вкладке и могут исчезнуть после обновления.'
+      storageWarning.value = 'Хранилище недоступно. Изменения корзины действуют только в этой вкладке и могут исчезнуть после обновления.'
     }
     if (disposed) database?.close()
   })()
@@ -75,7 +76,7 @@ export function useGuestCart() {
     await ready
     if (!database || disposed) return
     try { apply(await transact(database)) }
-    catch { warning.value = 'Не удалось прочитать сохранённую корзину. Обновите страницу и повторите действие.' }
+    catch { storageWarning.value = 'Не удалось прочитать сохранённую корзину. Обновите страницу и повторите действие.' }
   }
 
   async function update(change) {
@@ -100,12 +101,12 @@ export function useGuestCart() {
       if (!item && existingOnly) throw new Error('Позиция уже удалена в другой вкладке.')
       assertEditable(state, product.id)
       const category = product.category.trim().toLowerCase()
-      const limit = Object.hasOwn(limits, category) ? limits[category] : 0
       const quantity = (item?.quantity ?? 0) + delta
       const others = state.items.filter(row => row.id !== product.id)
-      const total = others.reduce((sum, row) => sum + (row.product.category === category ? row.quantity : 0), 0)
-      if (!limit || !Number.isSafeInteger(quantity) || quantity < 1 || total + quantity > limit) {
-        throw new Error(limit ? `Допустимое количество в категории — до ${limit}.` : 'Товар недоступен для добавления.')
+      const categoryChanged = item && item.product.category.trim().toLowerCase() !== category
+      if (!Number.isSafeInteger(quantity) || quantity < 1 ||
+        ((delta > 0 || categoryChanged) && quantity > remainingQuantity(others, product))) {
+        throw new Error(limitMessage)
       }
       const row = { id: product.id, product: { id: product.id, name: product.name, price: product.price, category }, quantity, revision }
       return { items: item ? state.items.map(saved => saved.id === row.id ? row : saved) : [...others, row] }
@@ -122,6 +123,7 @@ export function useGuestCart() {
     let attempt
     await update(state => {
       if (state.attempt?.expires > Date.now() || !state.items.length || (!retry && (state.attempt || state.review))) return {}
+      if (cartExceedsLimits(state.items)) throw new Error(limitMessage)
       attempt = {
         id: state.revision + 1, accountId, expires: Date.now() + importWindow,
         items: state.items.map(({ id, quantity, revision }) => ({ id, quantity, revision })),
@@ -147,7 +149,7 @@ export function useGuestCart() {
   function storage(event) {
     if (event.key === changeKey || event.key === null) void refresh()
     if (event.key === legacyKey && event.newValue !== null && database) {
-      warning.value = 'Старая вкладка изменила гостевую корзину. Обновите её. Снимок старой версии сохранён.'
+      storageWarning.value = 'Старая вкладка изменила гостевую корзину. Обновите её. Снимок старой версии сохранён.'
     }
   }
 

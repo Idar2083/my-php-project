@@ -7,6 +7,13 @@ import { validate as validateManifest } from './manifest.mjs'
 // Ingress first; MinIO last, after all of its application writers have exited.
 export const writerOrder = ['nginx', 'report-scheduler', 'outbox-worker', 'report-worker', 'php', 'minio-init', 'minio']
 
+export function atReleaseStage(stage, action) {
+  try { return action() } catch (cause) {
+    const reason = /^(?:MISSING_MINIO_APP_USER|MISSING_MINIO_APP_PASSWORD|COMPOSE_RENDER_FAILED|WRITER_UNSAFE|DUPLICATE_WRITER|SOURCE_RELEASE_MISMATCH|RELEASE_IMAGE_NOT_AVAILABLE|INVALID_POSTGRES_SOURCE|INVALID_MINIO_SOURCE|UNKNOWN_PROJECT_SERVICE|MISSING_OR_DUPLICATE_SERVICE)$/.exec(cause?.message)
+    throw new Error(`Production release failed [coordinator] stage=${stage}${reason && reason[0] === cause.message ? ' reason=' + reason[0] : ''}`, { cause })
+  }
+}
+
 // The remote wrapper and CI accept only this fixed diagnostic format.
 export function atImageStage(stage, action) {
   try { return action() } catch (error) {

@@ -10,11 +10,13 @@ use App\Modules\Cart\Domain\Models\CartItem;
 use App\Modules\Catalog\Domain\Models\Product;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Testing\TestResponse;
+use Tests\Support\FakesYooKassaCheckout;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
 
 final class GetOrderTest extends TestCase
 {
+    use FakesYooKassaCheckout;
     use RefreshDatabase;
 
     private User $user;
@@ -77,6 +79,7 @@ final class GetOrderTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->fakeYooKassaCheckout();
 
         $this->user = User::factory()->create();
 

@@ -8,7 +8,7 @@ let wrapper
 afterEach(() => wrapper?.unmount())
 const enabled = !!process.env.UI_API_URL && !!process.env.UI_TEST_ADMIN_PASSWORD
 
-it.runIf(enabled)('purchases through the real API and processes the same order as an administrator', async () => {
+it.runIf(enabled)('requires online payment through the real API and preserves the cart when YooKassa is disabled', async () => {
   const origin = new URL(process.env.UI_API_URL)
   expect(origin.hostname).toBe('127.0.0.1')
   vi.stubEnv('VITE_API_BASE_URL', '/api')
@@ -91,17 +91,34 @@ it.runIf(enabled)('purchases through the real API and processes the same order a
   await wait(() => wrapper.find('.cart-total .total').exists() && wrapper.get('.cart-total .total').text() === '25,00')
   await click('Оформить заказ')
   await wait(() => wrapper.find('[name=region]').exists())
-  for (const field of ['region', 'city', 'street', 'house', 'postal_code']) await wrapper.get(`[name=${field}]`).setValue('Test address')
+  await wait(() => text().includes('Онлайн-оплата временно недоступна'))
+  expect(wrapper.find('[name=payment_method]').exists()).toBe(false)
+  expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeDefined()
   await wrapper.get('form').trigger('submit')
-  await wait(() => /Заказ №\d+ оформлен/.test(text()))
-  const id = text().match(/Заказ №(\d+) оформлен/)[1]
+  expect(responses.some(line => line.startsWith('POST /api/orders '))).toBe(false)
+
+  const headers = {
+    ...browserHeaders(),
+    'Content-Type': 'application/json',
+    'X-XSRF-TOKEN': decodeURIComponent(cookies.get('XSRF-TOKEN').split('=')[1]),
+    'Idempotency-Key': randomUUID(),
+  }
+  const checkout = async (body, requestHeaders = headers) => nativeFetch(`${origin.origin}/api/orders`, {
+    method: 'POST', headers: requestHeaders, body: JSON.stringify({ delivery_method: 'pickup', ...body }),
+  })
+  const manual = await checkout({ payment_method: 'manual' })
+  expect(manual.status).toBe(422)
+  expect((await manual.json()).errors).toHaveProperty('payment_method')
+  const withoutKey = { ...headers }
+  delete withoutKey['Idempotency-Key']
+  const missingKey = await checkout({}, withoutKey)
+  expect(missingKey.status).toBe(422)
+  expect((await missingKey.json()).errors).toHaveProperty('checkout_key')
+  expect((await checkout({ payment_method: 'online' })).status).toBe(503)
   await click('Мои заказы')
-  await click(`Подробнее о заказе №${id}`)
-  await wait(() => wrapper.find('.order-detail').exists())
-  expect(wrapper.get('.order-detail').text()).toContain('25,00')
-  expect(wrapper.get('.order-detail').text()).toContain('UI integration pizza')
+  await wait(() => text().includes('Заказов пока нет'))
   await click('Корзина')
-  await wait(() => text().includes('Корзина пуста'))
+  await wait(() => wrapper.find('.cart-total .total').exists() && wrapper.get('.cart-total .total').text() === '25,00')
   await click('Выйти')
   await wait(() => text().includes('Вы вышли из аккаунта'))
   expect((await nativeFetch(`${origin.origin}/api/me`, { headers: oldHeaders })).status).toBe(401)
@@ -111,27 +128,6 @@ it.runIf(enabled)('purchases through the real API and processes the same order a
   await wrapper.get('form').trigger('submit')
   await wait(() => text().includes('Заказы магазина'))
   await click('Заказы магазина')
-  await click(`Подробнее о заказе №${id}`)
-  await wait(() => wrapper.find('[name=status]').exists())
-  expect(wrapper.get('.order-detail').text()).toContain(email)
-  expect(wrapper.get('.order-detail').text()).toContain('25,00')
-  await wrapper.get('[name=status]').setValue('in_process')
-  await wrapper.get('form').trigger('submit')
-  await wait(() => text().includes('Статус обновлён') && wrapper.find('[name=status]').exists())
-  expect(wrapper.get('.order-detail').text()).toContain('Готовится')
-  await wrapper.get('[name=status]').setValue('completed')
-  await wrapper.get('form').trigger('submit')
-  await wait(() => text().includes('Заказ закрыт'))
-  await click('Выйти')
-  await wait(() => text().includes('Вы вышли из аккаунта'))
-  await click('Войти')
-  await wrapper.get('[name=email]').setValue(email)
-  await wrapper.get('[name=password]').setValue(password)
-  await wrapper.get('form').trigger('submit')
-  await wait(() => text().includes('Вы вошли в аккаунт'))
-  await click('Мои заказы')
-  await click(`Подробнее о заказе №${id}`)
-  await wait(() => wrapper.find('.order-detail').exists())
-  expect(wrapper.get('.order-detail').text()).toContain('Завершён')
-  expect(text()).not.toContain('Заказы магазина')
+  await wait(() => wrapper.get('h1').text() === 'Заказы магазина')
+  expect((await nativeFetch(`${origin.origin}/api/admin/orders`, { headers: browserHeaders() })).status).toBe(200)
 }, 60000)
