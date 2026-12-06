@@ -2,7 +2,7 @@
 import RequestError from './RequestError.vue'
 import { formatAmount, totalAmount } from '../presentation.js'
 
-defineProps({ items: Array, busy: Boolean, error: Error, uncertain: Boolean, canReplay: Boolean, onlineAvailable: Boolean, pickupAddress: String, customer: Object })
+defineProps({ items: Array, busy: Boolean, error: Error, uncertain: Boolean, canReplay: Boolean, onlineAvailable: Boolean, manualAvailable: Boolean, pickupAddress: String, customer: Object })
 defineEmits(['submit', 'history', 'verify', 'cart', 'replay'])
 const address = defineModel({ type: Object, required: true })
 const fields = [
@@ -34,8 +34,9 @@ const fields = [
       <form @submit.prevent="$emit('submit')" :aria-busy="busy">
         <fieldset :disabled="busy">
           <h2>Получение и оплата</h2>
-          <p>Онлайн-оплата через YooKassa</p>
-          <p v-if="!onlineAvailable && !uncertain" class="notice warning" role="status">
+          <p v-if="manualAvailable">Оформление без онлайн-оплаты</p>
+          <p v-else>Онлайн-оплата через YooKassa</p>
+          <p v-if="!onlineAvailable && !manualAvailable && !uncertain" class="notice warning" role="status">
             Онлайн-оплата временно недоступна. Вернитесь в корзину и попробуйте оформить заказ позже.
           </p>
           <label>Способ получения
@@ -57,7 +58,7 @@ const fields = [
               <p v-if="error?.fields?.[field]" :id="'checkout-' + field" class="field-error">{{ error.fields[field].join(' ') }}</p>
             </div>
           </div>
-          <button type="submit" :disabled="uncertain || !onlineAvailable || !items?.length">{{ busy ? 'Отправляем заказ…' : 'Перейти к оплате' }}</button>
+          <button type="submit" :disabled="uncertain || (!onlineAvailable && !manualAvailable) || !items?.length">{{ busy ? 'Отправляем заказ…' : (manualAvailable ? 'Оформить заказ' : 'Перейти к оплате') }}</button>
         </fieldset>
       </form>
       <button class="text-button" :disabled="busy" @click="$emit('cart')">Вернуться в корзину</button>

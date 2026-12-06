@@ -55,34 +55,42 @@ final class OrderDocumentationTest extends TestCase
         $this->assertSame('string', $schemas['OrderItem']['properties']['price']['type']);
         $this->assertSame('string', $schemas['CreatedOrder']['properties']['total_price']['type']);
         $this->assertSame(['created', 'paid', 'in_process', 'completed', 'cancelled', 'delivering'], $schemas['CreatedOrder']['properties']['status']['enum']);
-        $this->assertSame(['online'], $request['properties']['payment_method']['enum']);
-        $this->assertTrue($operation['parameters'][0]['required']);
+        $this->assertSame(['online', 'manual'], $request['properties']['payment_method']['enum']);
+        $this->assertFalse($operation['parameters'][0]['required']);
+        $this->assertSame(['data'], $schemas['CreateOrderResponse']['required']);
+        $this->assertArrayHasKey('/api/orders/checkout-options', $document['paths']);
+        $this->assertArrayHasKey('/api/webhooks/yookassa', $document['paths']);
         $this->assertSame('Idempotency-Key', $operation['parameters'][0]['name']);
         $this->assertSame('#/components/schemas/OnlinePaymentAttempt', $schemas['CreateOrderResponse']['properties']['payment']['$ref']);
         $this->assertSame('resumeOrderPayment', $document['paths']['/api/orders/{orderId}/payments/{paymentId}']['post']['operationId']);
         $this->assertSame('retryCanceledOrderPayment', $document['paths']['/api/orders/{orderId}/payments/{paymentId}/retry']['post']['operationId']);
     }
 
-    public function test_success_example_matches_http_response_and_clears_cart(): void
+    public function test_success_example_matches_http_response_and_reserves_cart(): void
     {
         $this->travelTo(now()->setDate(2_026, 10, 9)->setTime(12, 0));
         $cart = $this->cart(2);
+        $item = $cart->items->sole();
         $operation = $this->document()['paths']['/api/orders']['post'];
         $response = $this->postJson('/api/orders', $this->request())->assertCreated();
         $expected = $operation['responses']['201']['content']['application/json']['example'];
         $expected['data']['id'] = $response->json('data.id');
         $expected['data']['items'][0]['id'] = $response->json('data.items.0.id');
-        $expected['data']['items'][0]['product_id'] = $cart->items->first()->product_id;
-        $expected['data']['items'][0]['product']['id'] = $cart->items->first()->product_id;
+        $expected['data']['items'][0]['product_id'] = $item->product_id;
+        $expected['data']['items'][0]['product']['id'] = $item->product_id;
         $expected['payment']['order_id'] = $expected['data']['id'];
         $expected['payment']['id'] = $response->json('payment.id');
         $expected['payment']['resume_url'] = '/api/orders/' . $expected['data']['id'] . '/payments/' . $expected['payment']['id'];
         $response->assertExactJson($expected);
-        $this->assertDatabaseCount('cart_items', 0);
-        $this->assertDatabaseHas('carts', ['id' => $cart->id]);
         $this->withHeader('Idempotency-Key', (string) Str::uuid());
+        $message = 'This cart is already linked to an order. Continue payment from your orders.';
         $this->postJson('/api/orders', $this->request())->assertUnprocessable()
-            ->assertExactJson($operation['responses']['422']['content']['application/json']['examples']['emptyCart']['value']);
+            ->assertExactJson(['message' => $message, 'errors' => ['cart' => [$message]]]);
+        $this->assertDatabaseHas('carts', ['id' => $cart->id, 'checkout_order_id' => $response->json('data.id')]);
+        $this->assertDatabaseCount('cart_items', 1);
+        $this->assertDatabaseHas('cart_items', ['id' => $item->id, 'cart_id' => $cart->id, 'product_id' => $item->product_id, 'quantity' => 2]);
+        $this->assertDatabaseCount('orders', 1);
+        $this->assertDatabaseCount('payments', 1);
     }
 
     public function test_optional_address_fields_and_supported_delivery_method(): void

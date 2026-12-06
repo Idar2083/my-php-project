@@ -13,14 +13,15 @@ final class ProductionHttpConfigurationTest extends TestCase
 {
     public function createApplication()
     {
-        // phpunit.xml also sets APP_ENV in $_SERVER, which Laravel reads first.
-        $previous = $_SERVER['APP_ENV'];
-        $_SERVER['APP_ENV'] = $_ENV['APP_ENV'];
+        // Laravel reads $_SERVER before the environment updated by WithEnvironmentVariable.
+        $overrides = array_flip(['APP_ENV', 'APP_URL', 'SANCTUM_STATEFUL_DOMAINS', 'TRUSTED_PROXY_IP']);
+        $previous = array_intersect_key($_SERVER, $overrides);
+        $_SERVER = array_diff_key($_SERVER, $overrides);
 
         try {
             return parent::createApplication();
         } finally {
-            $_SERVER['APP_ENV'] = $previous;
+            $_SERVER = array_replace(array_diff_key($_SERVER, $overrides), $previous);
         }
     }
 

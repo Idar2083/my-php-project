@@ -9,7 +9,7 @@ use OpenApi\Attributes as OA;
 #[OA\Post(
     path: '/api/orders',
     operationId: 'createOrder',
-    description: 'Creates an order from the authenticated user cart with a mandatory YooKassa payment. Repeat the same key and request to recover the order and its current payment attempt. The response contains the payment redirect or recovery information. The cart is cleared after YooKassa accepts the payment attempt.',
+    description: 'With the provider disabled, an unkeyed legacy request or explicit manual checkout creates an unpaid order. A keyed request without a method retains online intent. Online checkout always requires a UUID. Once an online attempt exists, provider failures are returned in payment.error and the same checkout can be replayed without another charge.',
     summary: 'Create an order from the current cart',
     security: [['bearerAuth' => []]],
     requestBody: new OA\RequestBody(required: true, content: new OA\JsonContent(ref: '#/components/schemas/CreateOrderRequest', example: [
@@ -17,11 +17,12 @@ use OpenApi\Attributes as OA;
     ])),
     tags: ['Order'],
     parameters: [
-        new OA\Parameter(name: 'Idempotency-Key', description: 'Use a new UUID for each intended order and reuse it after an uncertain checkout response.', in: 'header', required: true, schema: new OA\Schema(type: 'string', format: 'uuid')),
+        new OA\Parameter(name: 'Idempotency-Key', description: 'Required for online payment. Optional for explicit manual checkout. Reuse the same UUID and request on retry.', in: 'header', required: false, schema: new OA\Schema(type: 'string', format: 'uuid')),
+        new OA\Parameter(name: 'X-Pizza-Checkout-Cart', description: 'Optional snapshot of item IDs, quantities and unit prices in cents, ordered by cart item ID.', in: 'header', schema: new OA\Schema(type: 'string', maxLength: 2_048)),
     ],
     responses: [
         new OA\Response(response: 200, description: 'Replay of an existing checkout.', content: new OA\JsonContent(ref: '#/components/schemas/CreateOrderResponse')),
-        new OA\Response(response: 201, description: 'Order and payment attempt created.', content: new OA\JsonContent(ref: '#/components/schemas/CreateOrderResponse', example: ['data' => [
+        new OA\Response(response: 201, description: 'Order created. Only online checkout includes a payment attempt.', content: new OA\JsonContent(ref: '#/components/schemas/CreateOrderResponse', example: ['data' => [
             'id' => 1, 'status' => 'created', 'total_price' => '1000.00', 'delivery_method' => 'delivery',
             'payment_method' => 'online', 'test_order' => true, 'paid_at' => null, 'pickup_address' => null,
             'address' => ['region' => 'Moscow Region', 'city' => 'Moscow', 'street' => 'Tverskaya', 'house' => '1', 'entrance' => null, 'apartment' => null, 'postal_code' => '125009'],
@@ -74,6 +75,40 @@ use OpenApi\Attributes as OA;
         new OA\Response(response: 404, description: 'The order or payment is unavailable to the caller.'),
         new OA\Response(response: 409, description: 'A replacement is unavailable for this attempt.'),
         new OA\Response(response: 503, description: 'Test online checkout configuration is invalid.'),
+    ],
+)]
+#[OA\Get(
+    path: '/api/orders/checkout-options',
+    operationId: 'getCheckoutOptions',
+    security: [['bearerAuth' => []]],
+    tags: ['Order'],
+    responses: [
+        new OA\Response(response: 200, description: 'Available checkout modes. Both flags are false for invalid online configuration.', content: new OA\JsonContent(
+            required: ['manual_checkout_available', 'online_payment_available', 'pickup_address'],
+            properties: [
+                new OA\Property(property: 'manual_checkout_available', type: 'boolean'),
+                new OA\Property(property: 'online_payment_available', type: 'boolean'),
+                new OA\Property(property: 'pickup_address', type: 'string', nullable: true),
+            ],
+        )),
+        new OA\Response(response: 401, description: 'Authentication required.'),
+    ],
+)]
+#[OA\Post(
+    path: '/api/webhooks/yookassa',
+    operationId: 'receiveYooKassaNotification',
+    description: 'Verifies the current object via an authenticated GET to the provider before applying its state.',
+    requestBody: new OA\RequestBody(required: true, content: new OA\JsonContent(required: ['type', 'event', 'object'], properties: [
+        new OA\Property(property: 'type', type: 'string', enum: ['notification']),
+        new OA\Property(property: 'event', type: 'string'),
+        new OA\Property(property: 'object', required: ['id'], properties: [new OA\Property(property: 'id', type: 'string')], type: 'object'),
+    ])),
+    tags: ['Order'],
+    responses: [
+        new OA\Response(response: 200, description: 'Processed or acknowledged without a matching state change.'),
+        new OA\Response(response: 400, description: 'Invalid envelope.'),
+        new OA\Response(response: 429, description: 'Rate limit reached.'),
+        new OA\Response(response: 503, description: 'Verification temporarily unavailable.'),
     ],
 )]
 final class OrderOperations

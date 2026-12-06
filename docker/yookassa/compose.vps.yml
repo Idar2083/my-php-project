@@ -1,0 +1,23 @@
+# Apply after docker-compose.yookassa.yml from the same project directory.
+services:
+  php:
+    build: !reset null
+    image: ${STAND_PHP_IMAGE:?Set the PHP image from the acceptance delivery}
+    pull_policy: never
+    environment: &host-proxy
+      TRUSTED_PROXY_IP: ${STAND_TRUSTED_PROXY_IP:-}
+
+  report-scheduler:
+    build: !reset null
+    image: ${STAND_PHP_IMAGE:?Set the PHP image from the acceptance delivery}
+    pull_policy: never
+    environment: *host-proxy
+
+  nginx:
+    build: !reset null
+    image: ${STAND_NGINX_IMAGE:?Set the Nginx image from the acceptance delivery}
+    pull_policy: never
+    environment: !reset {}
+    ports: !override
+      - '127.0.0.1:8180:80'
+    volumes: !reset []

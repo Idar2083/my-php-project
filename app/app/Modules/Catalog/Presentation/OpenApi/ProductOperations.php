@@ -9,17 +9,17 @@ use OpenApi\Attributes as OA;
 #[OA\Get(
     path: '/api/products',
     operationId: 'listProducts',
-    description: 'Public catalog ordered by id ascending, with 30 products per page. No filters, configurable sorting, or per_page parameter are supported. The page input is converted to an integer by Laravel without Form Request validation; no validation-error response is guaranteed. Empty and out-of-range pages return an empty data array. Pagination URLs use the request origin. No operation-specific error responses are defined; infrastructure failures are not a stable catalog error contract.',
+    description: 'Public catalog ordered by ID, with 30 products per page. Pages beyond the last return an empty collection.',
     summary: 'List products',
     security: [],
     tags: ['Catalog'],
     parameters: [
         new OA\Parameter(
             name: 'page',
-            description: 'Page number. Defaults to 1. Invalid values are not rejected by a dedicated validator.',
+            description: 'Page number. Defaults to 1.',
             in: 'query',
             required: false,
-            schema: new OA\Schema(type: 'integer', default: 1),
+            schema: new OA\Schema(type: 'integer', default: 1, maximum: 1_000_000, minimum: 1),
             example: 1,
         ),
     ],
@@ -99,6 +99,25 @@ use OpenApi\Attributes as OA;
                 ],
             ),
         ),
+        new OA\Response(response: 422, description: 'Invalid page number.'),
+    ],
+)]
+#[OA\Get(
+    path: '/api/products/{product}/image/{version}',
+    operationId: 'getProductImage',
+    tags: ['Catalog'],
+    parameters: [
+        new OA\Parameter(name: 'product', in: 'path', required: true, schema: new OA\Schema(type: 'integer', minimum: 1)),
+        new OA\Parameter(name: 'version', in: 'path', required: true, schema: new OA\Schema(type: 'string', pattern: '^[a-f0-9]{16}$')),
+    ],
+    responses: [
+        new OA\Response(response: 200, description: 'Product image.', content: [
+            new OA\MediaType(mediaType: 'image/jpeg', schema: new OA\Schema(type: 'string', format: 'binary')),
+            new OA\MediaType(mediaType: 'image/png', schema: new OA\Schema(type: 'string', format: 'binary')),
+            new OA\MediaType(mediaType: 'image/webp', schema: new OA\Schema(type: 'string', format: 'binary')),
+        ]),
+        new OA\Response(response: 404, description: 'Product, version or image is missing.'),
+        new OA\Response(response: 503, description: 'Storage read failed.'),
     ],
 )]
 final class ProductOperations

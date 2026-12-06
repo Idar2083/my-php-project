@@ -115,6 +115,30 @@ final class ApiSecurityTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors('delivery_method');
     }
 
+    public function test_all_numeric_routes_reject_zero_non_decimal_and_overflow_before_binding(): void
+    {
+        $this->actingAs(User::factory()->admin()->create(), 'api');
+        foreach (app('router')->getRoutes() as $route) {
+            if (!str_starts_with($route->uri(), 'api/')) {
+                continue;
+            }
+            $values = array_fill_keys($route->parameterNames(), '1');
+            foreach ($route->parameterNames() as $name) {
+                if ($name === 'version') {
+                    continue;
+                }
+                self::assertSame(\App\Http\Middleware\ValidateRouteIdentifiers::POSITIVE_ID, $route->wheres[$name] ?? null, $route->uri());
+                foreach (['0', '1.5', PHP_INT_MAX . '0'] as $invalid) {
+                    $uri = $route->uri();
+                    foreach ([$name => $invalid, 'version' => '1234567890abcdef'] + $values as $key => $value) {
+                        $uri = str_replace('{' . $key . '}', $value, $uri);
+                    }
+                    $this->json($route->methods()[0], '/' . $uri)->assertNotFound();
+                }
+            }
+        }
+    }
+
     public function test_legacy_report_errors_are_never_exposed(): void
     {
         $this->actingAs(User::factory()->admin()->create(), 'api');

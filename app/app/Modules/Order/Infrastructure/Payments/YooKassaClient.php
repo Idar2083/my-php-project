@@ -14,7 +14,6 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Uri;
 
-/** @phpstan-type PaymentSnapshot array{id: string, status: ?PaymentStatus, amount: string, currency: string, test: bool, confirmation_url: ?string, order_id: ?string, payment_id: ?string, attempt_id: ?string, merchant_fingerprint: string} */
 final class YooKassaClient
 {
     public function assertConfigured(): void
@@ -58,38 +57,28 @@ final class YooKassaClient
         return $settings['timeout'];
     }
 
-    /** @return array{id: string, status: PaymentStatus, amount: string, currency: string, test: true, confirmation_url: ?string} */
-    public function create(Payment $payment): array
+    public function create(Payment $payment): YooKassaPaymentSnapshot
     {
         $this->submissionTimeout($payment);
-        $response = $this->request($this->settings(), payment: $payment);
+        $settings = $this->settings();
+        $response = $this->request($settings, payment: $payment);
         $data = $response->json();
-        $snapshot = $this->snapshot($data);
-        $status = $snapshot['status'];
-        $confirmation = $snapshot['confirmation_url'];
+        $snapshot = $this->snapshot($data, $this->fingerprint($settings['shop'], $settings['endpoint']));
+        $status = $snapshot->status;
+        $confirmation = $snapshot->confirmationUrl;
 
         if (
-            $status === null || $snapshot['test'] !== true || !$this->matchesAttempt($data, $payment)
+            !$status instanceof PaymentStatus || !$snapshot->test || !$this->matchesAttempt($data, $payment)
             || ($status === PaymentStatus::PENDING
                 && ($confirmation === null || data_get($data, 'confirmation.type') !== 'redirect'))
         ) {
             throw new TranslatableException('api.order.payment_invalid_response', statusCode: 502);
         }
 
-        return [
-            'id' => $snapshot['id'],
-            'status' => $status,
-            'amount' => $snapshot['amount'],
-            'currency' => $snapshot['currency'],
-            'test' => true,
-            'confirmation_url' => $confirmation,
-        ];
+        return $snapshot;
     }
 
-    /**
-     * @return PaymentSnapshot|null
-     */
-    public function getPayment(string $id, ?int $timeout = null): ?array
+    public function getPayment(string $id, ?int $timeout = null): ?YooKassaPaymentSnapshot
     {
         $settings = $this->settings();
         $response = $this->request($settings, readUrl: $settings['endpoint'] . '/' . rawurlencode($id), timeout: $timeout);
@@ -99,30 +88,25 @@ final class YooKassaClient
         }
 
         $data = $response->json();
-        $snapshot = $this->snapshot($data);
+        $snapshot = $this->snapshot($data, $this->fingerprint($settings['shop'], $settings['endpoint']));
 
-        if ($snapshot['id'] !== $id) {
+        if ($snapshot->id !== $id) {
             throw new TranslatableException('api.order.payment_invalid_response', statusCode: 502);
         }
 
-        $orderId = data_get($data, 'metadata.order_id');
-        $paymentId = data_get($data, 'metadata.payment_id');
-        $attemptId = data_get($data, 'metadata.attempt_id');
-
-        return $snapshot + [
-            'order_id' => is_string($orderId) ? $orderId : null,
-            'payment_id' => is_string($paymentId) ? $paymentId : null,
-            'attempt_id' => is_string($attemptId) ? $attemptId : null,
-            'merchant_fingerprint' => $this->fingerprint($settings['shop'], $settings['endpoint']),
-        ];
+        return $snapshot;
     }
 
     /**
-     * @return array{items: list<array{id: string, order_id: mixed, payment_id: mixed, attempt_id: mixed}>, cursor: ?string}
+     * @return array{items: list<array{id: string, order_id: ?string, payment_id: ?string, attempt_id: ?string}>, cursor: ?string}
      */
-    public function listPayments(string $from, string $until, ?string $cursor, int $timeout): array
+    public function listPayments(Payment $payment, string $from, string $until, ?string $cursor, int $timeout): array
     {
         $settings = $this->settings();
+        if ($payment->merchant_fingerprint !== $this->fingerprint($settings['shop'], $settings['endpoint'])) {
+            throw new TranslatableException('api.order.payment_configuration', statusCode: 503);
+        }
+
         $query = ['created_at.gte' => $from, 'created_at.lt' => $until, 'limit' => 100];
 
         if ($cursor !== null) {
@@ -155,21 +139,23 @@ final class YooKassaClient
 
             $matches[] = [
                 'id' => $id,
-                'order_id' => data_get($item, 'metadata.order_id'),
-                'payment_id' => data_get($item, 'metadata.payment_id'),
-                'attempt_id' => data_get($item, 'metadata.attempt_id'),
+                'order_id' => $this->metadata($item, 'order_id'),
+                'payment_id' => $this->metadata($item, 'payment_id'),
+                'attempt_id' => $this->metadata($item, 'attempt_id'),
             ];
         }
 
         return ['items' => $matches, 'cursor' => $next];
     }
 
-    /**
-     * A null status represents verified waiting_for_capture, which has no local status.
-     *
-     * @return array{id: string, status: ?PaymentStatus, amount: string, currency: string, test: bool, confirmation_url: ?string}
-     */
-    private function snapshot(mixed $data): array
+    private function metadata(mixed $data, string $key): ?string
+    {
+        $value = data_get($data, 'metadata.' . $key);
+
+        return is_string($value) ? $value : null;
+    }
+
+    private function snapshot(mixed $data, string $fingerprint): YooKassaPaymentSnapshot
     {
         $id = data_get($data, 'id');
         $statusValue = data_get($data, 'status');
@@ -179,22 +165,27 @@ final class YooKassaClient
         $test = data_get($data, 'test');
 
         if (
-            !is_string($id) || trim($id) === '' || strlen($id) > 255
+            !is_string($id) || preg_match('/^[a-zA-Z0-9_-]{1,64}$/D', $id) !== 1
             || ($status === null && $statusValue !== 'waiting_for_capture')
-            || !is_string($amount) || !is_string($currency) || !is_bool($test)
+            || !is_string($amount) || preg_match('/^[0-9]+[.][0-9]{2}$/D', $amount) !== 1
+            || !is_string($currency) || preg_match('/^[A-Z]{3}$/D', $currency) !== 1 || !is_bool($test)
             || ($status === PaymentStatus::SUCCEEDED && data_get($data, 'paid') !== true)
         ) {
             throw new TranslatableException('api.order.payment_invalid_response', statusCode: 502);
         }
 
-        return [
-            'id' => $id,
-            'status' => $status,
-            'amount' => $amount,
-            'currency' => $currency,
-            'test' => $test,
-            'confirmation_url' => $this->httpsUrl(data_get($data, 'confirmation.confirmation_url')),
-        ];
+        return new YooKassaPaymentSnapshot(
+            $id,
+            $status,
+            $amount,
+            $currency,
+            $test,
+            $this->httpsUrl(data_get($data, 'confirmation.confirmation_url')),
+            $this->metadata($data, 'order_id'),
+            $this->metadata($data, 'payment_id'),
+            $this->metadata($data, 'attempt_id'),
+            $fingerprint,
+        );
     }
 
     /** @param array{shop: string, secret: string, endpoint: string, timeout: int, connect_timeout: int} $settings */

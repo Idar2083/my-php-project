@@ -8,28 +8,26 @@ use App\Modules\Order\Domain\Enums\PaymentStatus;
 use App\Modules\Order\Domain\Models\Order;
 use App\Modules\Order\Domain\Models\Payment;
 use App\Modules\Order\Domain\TestPaymentEnvironment;
-use App\Modules\Order\Infrastructure\Payments\YooKassaClient;
+use App\Modules\Order\Infrastructure\Payments\YooKassaPaymentSnapshot;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
-/** @phpstan-import-type PaymentSnapshot from YooKassaClient */
 final class YooKassaPaymentState
 {
     public function __construct(private PaymentService $payments)
     {
     }
 
-    /** @param PaymentSnapshot $snapshot */
-    public function apply(array $snapshot, ?string $event = null, ?int $expectedPayment = null): bool
+    public function apply(YooKassaPaymentSnapshot $snapshot, ?string $event = null, ?int $expectedPayment = null): bool
     {
-        if (!TestPaymentEnvironment::allowsTestPayments() || !$snapshot['test']) {
+        if (!TestPaymentEnvironment::allowsTestPayments() || !$snapshot->test) {
             return false;
         }
 
-        $providerId = $snapshot['id'];
-        $paymentId = $this->localId($snapshot['payment_id']);
-        $orderId = $this->localId($snapshot['order_id']);
+        $providerId = $snapshot->id;
+        $paymentId = $this->localId($snapshot->paymentId);
+        $orderId = $this->localId($snapshot->orderId);
 
         if ($paymentId === null || $orderId === null || ($expectedPayment !== null && $expectedPayment !== $paymentId)) {
             return false;
@@ -43,9 +41,9 @@ final class YooKassaPaymentState
 
                 if (
                     $payment === null || $payment->first_submitted_at === null
-                    || $payment->idempotency_key !== $snapshot['attempt_id']
-                    || $payment->merchant_fingerprint !== $snapshot['merchant_fingerprint']
-                    || $payment->amount !== $snapshot['amount'] || $payment->currency !== $snapshot['currency']
+                    || $payment->idempotency_key !== $snapshot->attemptId
+                    || $payment->merchant_fingerprint !== $snapshot->merchantFingerprint
+                    || $payment->amount !== $snapshot->amount || $payment->currency !== $snapshot->currency
                     || !$payment->test
                     || ($payment->provider_payment_id !== null && $payment->provider_payment_id !== $providerId)
                     || Payment::query()->where('provider_payment_id', $providerId)->whereKeyNot($paymentId)->exists()
@@ -53,7 +51,7 @@ final class YooKassaPaymentState
                     return false;
                 }
 
-                $status = $snapshot['status'];
+                $status = $snapshot->status;
                 if ($payment->status !== PaymentStatus::PENDING) {
                     if ($status !== $payment->status) {
                         Log::warning('YooKassa state conflicts with a terminal local payment.', [
@@ -67,11 +65,11 @@ final class YooKassaPaymentState
                 }
 
                 $verifiedEvent = 'payment.' . ($status->value ?? 'waiting_for_capture');
-                if ($event !== null && ($event !== $verifiedEvent || ($status === null && $payment->provider_payment_id !== null))) {
+                if ($event !== null && ($event !== $verifiedEvent || (!$status instanceof PaymentStatus && $payment->provider_payment_id !== null))) {
                     return true;
                 }
 
-                if ($event === null && $status === null) {
+                if ($event === null && !$status instanceof PaymentStatus) {
                     Log::warning('YooKassa payment is waiting for capture.', ['payment_id' => $paymentId]);
                 }
 
@@ -79,11 +77,17 @@ final class YooKassaPaymentState
                     $paymentId,
                     $providerId,
                     $status ?? PaymentStatus::PENDING,
-                    $snapshot['amount'],
-                    $snapshot['currency'],
+                    $snapshot->amount,
+                    $snapshot->currency,
                     true,
-                    $snapshot['confirmation_url'] ?? $payment->confirmation_url,
+                    $snapshot->confirmationUrl ?? $payment->confirmation_url,
                 );
+
+                if ($event !== null) {
+                    DB::afterCommit(static fn () => Log::info('Verified YooKassa notification applied.', [
+                        'payment_id' => $paymentId, 'order_id' => $orderId, 'event' => $event,
+                    ]));
+                }
 
                 return true;
             });

@@ -38,6 +38,7 @@ const uncertain = ref(false)
 const completedOrder = ref(null)
 const checkoutAttempt = ref(null)
 const onlineAvailable = ref(false)
+const manualAvailable = ref(false)
 const pickupAddress = ref(null)
 const paymentOrderId = ref(null)
 const initialPayment = ref(null)
@@ -247,6 +248,7 @@ async function startCheckout() {
     if (!user.value) return
     pickupAddress.value = options?.pickup_address ?? null
     onlineAvailable.value = options?.online_payment_available === true
+    manualAvailable.value = options?.manual_checkout_available === true && !onlineAvailable.value
     view.value = 'checkout'
   } finally { busy.value = false }
 }
@@ -317,9 +319,7 @@ function restoreOrderReview(id) {
     if (sessionStorage.getItem(`pizza.order-review.${id}`)) uncertain.value = true
     if (!checkoutAttempt.value) {
       const saved = JSON.parse(sessionStorage.getItem(`pizza.checkout.${id}`))
-      if (saved?.body?.payment_method === 'manual') {
-        clearCheckout()
-      } else if (saved?.key && saved.body?.payment_method === 'online') {
+      if (saved?.key && ['online', 'manual'].includes(saved.body?.payment_method)) {
         checkoutAttempt.value = saved
         uncertain.value = true
         address.value = { ...saved.body }
@@ -371,7 +371,7 @@ function openCheckoutRecovery() {
 
 async function submitOrder(replay = false) {
   if (locked.value || !user.value || (replay ? !checkoutAttempt.value : uncertain.value ||
-    !onlineAvailable.value || server.loading.value || !serverItems.value?.length)) return
+    (!onlineAvailable.value && !manualAvailable.value) || server.loading.value || !serverItems.value?.length)) return
   const revision = sessionRevision
   submitting.value = true
   error.value = null
@@ -395,7 +395,7 @@ async function submitOrder(replay = false) {
         key: crypto.randomUUID(), cart: before,
         body: {
           ...(address.value.delivery_method === 'pickup' ? { delivery_method: 'pickup' } : address.value),
-          payment_method: 'online',
+          payment_method: onlineAvailable.value ? 'online' : 'manual',
         },
       }
       try { sessionStorage.setItem(`pizza.checkout.${user.value.id}`, JSON.stringify(draft)) }
@@ -409,10 +409,19 @@ async function submitOrder(replay = false) {
     if (revision !== sessionRevision) return
     if (!order.id || !Array.isArray(order.items) || !order.status ||
       order.total_price == null || !Number.isFinite(Number(order.total_price)) ||
-      (order.payment_method !== 'online' || result.payment?.order_id !== order.id)) {
+      order.payment_method !== body.payment_method ||
+      (body.payment_method === 'online' ? result.payment?.order_id !== order.id : result.payment != null)) {
       throw new Error('Неполный ответ заказа.')
     }
-    showCheckoutPayment(order, result.payment)
+    if (body.payment_method === 'manual') {
+      clearCheckout()
+      address.value = { delivery_method: 'delivery' }
+      view.value = 'orders'
+      notice.value = `Заказ №${order.id} оформлен.`
+      void server.refresh()
+    } else {
+      showCheckoutPayment(order, result.payment)
+    }
   } catch (failure) {
     if (revision !== sessionRevision) return
     if (replay && failure.status === 422 && failure.fields?.cart) {
@@ -517,7 +526,7 @@ async function logout() {
       </section>
       <CheckoutView v-else-if="view === 'checkout' && user" v-model="address" :items="serverItems"
         :busy="submitting" :error="error || server.error.value" :uncertain="uncertain" :can-replay="!!checkoutAttempt"
-        :online-available="onlineAvailable" :pickup-address="pickupAddress" :customer="user" @submit="submitOrder()" @replay="submitOrder(true)"
+        :manual-available="manualAvailable" :online-available="onlineAvailable" :pickup-address="pickupAddress" :customer="user" @submit="submitOrder()" @replay="submitOrder(true)"
         @verify="verifyOrderState" @history="navigate('orders')" @cart="navigate('cart')" />
       <PaymentOrderView v-else-if="view === 'payment' && user" :key="paymentOrderId" :order-id="paymentOrderId"
         :initial-order="completedOrder" :initial-payment="initialPayment" @orders="navigate('orders')" @catalog="navigate('catalog')" />

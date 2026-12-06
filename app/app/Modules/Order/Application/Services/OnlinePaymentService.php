@@ -39,12 +39,22 @@ final class OnlinePaymentService
         }
     }
 
-    /** @return array{Order, Payment} */
-    public function checkout(User $user, AddressDto $address, string $checkoutKey, ?string $paymentMethod = null, ?string $expectedCart = null): array
+    /** @return array{Order, ?Payment} */
+    public function checkout(User $user, AddressDto $address, ?string $checkoutKey, ?string $paymentMethod = null, ?string $expectedCart = null): array
     {
+        // A keyed request with no method is the original online checkout contract.
+        $manual = config('yookassa.mode') === 'disabled' && ($paymentMethod === 'manual' || ($paymentMethod === null && $checkoutKey === null));
+        if ($checkoutKey === null) {
+            if (!$manual) {
+                throw new \InvalidArgumentException('Online checkout requires an idempotency key.');
+            }
+
+            return [$this->orders->create($user, $address, $expectedCart), null];
+        }
+
         $fingerprint = hash('sha256', json_encode([$address, $paymentMethod, $expectedCart], JSON_THROW_ON_ERROR));
 
-        return DB::transaction(function () use ($user, $address, $checkoutKey, $expectedCart, $fingerprint): array {
+        return DB::transaction(function () use ($user, $address, $checkoutKey, $expectedCart, $fingerprint, $manual): array {
             User::query()->lock('FOR NO KEY UPDATE')->findOrFail($user->id);
             $order = Order::query()
                 ->where('user_id', $user->id)
@@ -52,23 +62,25 @@ final class OnlinePaymentService
                 ->first();
 
             if ($order !== null) {
-                if (!$order->test_order || !$order->requires_online_payment || $order->checkout_fingerprint !== $fingerprint) {
+                if ($order->requires_online_payment === $manual || $order->test_order === $manual || $order->checkout_fingerprint !== $fingerprint) {
                     throw new TranslatableException('api.order.checkout_key_conflict');
                 }
 
-                return [$order, $order->payments()->latest('id')->firstOrFail()];
+                return [$order->load('items.product'), $manual ? null : $order->payments()->latest('id')->firstOrFail()];
             }
 
-            $this->provider->assertConfigured();
+            if (!$manual) {
+                $this->provider->assertConfigured();
+            }
 
-            $order = $this->orders->create($user, $address, $expectedCart, holdCart: true);
-            $order->requires_online_payment = true;
-            $order->test_order = true;
+            $order = $this->orders->create($user, $address, $expectedCart, holdCart: !$manual);
+            $order->requires_online_payment = !$manual;
+            $order->test_order = !$manual;
             $order->checkout_key = $checkoutKey;
             $order->checkout_fingerprint = $fingerprint;
             $order->save();
 
-            return [$order, $this->prepareAttempt($order)];
+            return [$order, $manual ? null : $this->prepareAttempt($order)];
         });
     }
 
@@ -159,12 +171,12 @@ final class OnlinePaymentService
 
                     return $this->payments->recordProviderState(
                         $payment->id,
-                        $snapshot['id'],
-                        $snapshot['status'],
-                        $snapshot['amount'],
-                        $snapshot['currency'],
-                        $snapshot['test'],
-                        $snapshot['confirmation_url'],
+                        $snapshot->id,
+                        $snapshot->status ?? throw new \DomainException('Unsupported payment creation status.'),
+                        $snapshot->amount,
+                        $snapshot->currency,
+                        $snapshot->test,
+                        $snapshot->confirmationUrl,
                     );
                 });
 

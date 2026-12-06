@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace App\Modules\Order\Application\Services;
 
+use App\Modules\Cart\Domain\Models\Cart;
+use App\Modules\Order\Domain\Enums\OrderStatus;
 use App\Modules\Order\Domain\Enums\PaymentStatus;
+use App\Modules\Order\Domain\Models\Order;
 use App\Modules\Order\Domain\Models\Payment;
 use App\Modules\Order\Infrastructure\Payments\YooKassaClient;
+use App\Modules\Order\Infrastructure\Payments\YooKassaPaymentSnapshot;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
@@ -38,8 +43,12 @@ final class YooKassaPaymentSync
         }
     }
 
-    public function reconcile(Payment $payment): string
+    public function reconcile(Payment $payment, ?string $absenceConfirmation = null): string
     {
+        if ($payment->absence_confirmation !== null) {
+            return 'closed_absent';
+        }
+
         if (!$payment->test || $payment->merchant_fingerprint === null || !Str::isUuid($payment->idempotency_key)) {
             return 'insufficient_attempt_data';
         }
@@ -59,14 +68,23 @@ final class YooKassaPaymentSync
                 return 'deferred';
             }
 
+            if ($absenceConfirmation !== null) {
+                // Administrative closure requires the original request and merchant identity.
+                $this->provider->submissionTimeout($payment);
+            }
+
             [$providerId, $reason] = $this->findCandidate($payment, $submittedAt);
+            if ($reason === 'candidate_missing' && $absenceConfirmation !== null) {
+                return $this->closeConfirmedAbsent($payment, $absenceConfirmation);
+            }
+
             if ($providerId === null) {
                 return $reason;
             }
         }
 
         $snapshot = $this->provider->getPayment($providerId, self::REQUEST_TIMEOUT_SECONDS);
-        if ($snapshot === null) {
+        if (!$snapshot instanceof YooKassaPaymentSnapshot) {
             return 'provider_not_found';
         }
 
@@ -76,7 +94,7 @@ final class YooKassaPaymentSync
 
         $status = $payment->refresh()->status;
 
-        return $status === ($snapshot['status'] ?? PaymentStatus::PENDING)
+        return $status === ($snapshot->status ?? PaymentStatus::PENDING)
             ? $status->value
             : 'provider_state_unverified';
     }
@@ -102,6 +120,45 @@ final class YooKassaPaymentSync
         }
     }
 
+    private function closeConfirmedAbsent(Payment $searched, string $confirmation): string
+    {
+        // HTTP search is complete. Recheck under the same locks used by webhooks and retry.
+        return DB::transaction(static function () use ($searched, $confirmation): string {
+            $order = Order::query()->lockForUpdate()->findOrFail($searched->order_id);
+            $current = $order->payments()->lockForUpdate()->findOrFail($searched->id);
+            if ($current->absence_confirmation !== null) {
+                return 'closed_absent';
+            }
+
+            if (
+                !$order->test_order || !$order->requires_online_payment || $order->paid_at !== null || $order->status !== OrderStatus::CREATED
+                || $current->status !== PaymentStatus::PENDING || !$current->test || $current->provider_payment_id !== null
+                || $current->submission_locked_until?->isFuture() || !$current->first_submitted_at?->equalTo($searched->first_submitted_at)
+                || $current->merchant_fingerprint !== $searched->merchant_fingerprint || $current->idempotency_key !== $searched->idempotency_key
+                || $order->payments()->whereKeyNot($current->id)->whereIn('status', [PaymentStatus::PENDING, PaymentStatus::SUCCEEDED])->exists()
+            ) {
+                return 'provider_state_unverified';
+            }
+
+            $current->status = PaymentStatus::CANCELED;
+            $current->absence_confirmation = $confirmation;
+            $current->sync_stop_reason = 'absence_confirmed';
+            $current->sync_stopped_at = now();
+            $current->sync_stop_error = null;
+            $current->sync_queued_at = null;
+            $current->next_sync_at = null;
+            $current->confirmation_url = null;
+            $current->save();
+
+            $order->status = OrderStatus::CANCELLED;
+            $order->save();
+            Cart::query()->where('user_id', $order->user_id)->where('checkout_order_id', $order->id)
+                ->lockForUpdate()->first()?->releaseCheckout();
+
+            return 'closed_absent';
+        });
+    }
+
     /** @return array{string, null}|array{null, string} */
     private function findCandidate(Payment $payment, Carbon $submittedAt): array
     {
@@ -110,15 +167,21 @@ final class YooKassaPaymentSync
         $cursor = null;
         $seen = [];
         $candidate = null;
+        $unidentified = false;
 
         for ($pageNumber = 0; $pageNumber < self::PAGE_LIMIT; ++$pageNumber) {
-            $page = $this->provider->listPayments($from, $until, $cursor, self::REQUEST_TIMEOUT_SECONDS);
+            $page = $this->provider->listPayments($payment, $from, $until, $cursor, self::REQUEST_TIMEOUT_SECONDS);
             foreach ($page['items'] as $item) {
                 if (
                     $item['attempt_id'] !== $payment->idempotency_key
                     || $item['payment_id'] !== (string) $payment->id
                     || $item['order_id'] !== (string) $payment->order_id
                 ) {
+                    if ($item['attempt_id'] === $payment->idempotency_key || $item['payment_id'] === (string) $payment->id) {
+                        return [null, 'provider_state_unverified'];
+                    }
+
+                    $unidentified = $unidentified || !Str::isUuid($item['attempt_id'] ?? '');
                     continue;
                 }
 
@@ -131,7 +194,7 @@ final class YooKassaPaymentSync
 
             $cursor = $page['cursor'];
             if ($cursor === null) {
-                return $candidate === null ? [null, 'candidate_missing'] : [$candidate, null];
+                return $candidate === null ? [null, $unidentified ? 'search_incomplete' : 'candidate_missing'] : [$candidate, null];
             }
 
             if (isset($seen[$cursor])) {

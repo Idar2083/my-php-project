@@ -8,7 +8,7 @@ let wrapper
 afterEach(() => wrapper?.unmount())
 const enabled = !!process.env.UI_API_URL && !!process.env.UI_TEST_ADMIN_PASSWORD
 
-it.runIf(enabled)('requires online payment through the real API and preserves the cart when YooKassa is disabled', async () => {
+it.runIf(enabled)('places an unpaid order through the real API when YooKassa is disabled', async () => {
   const origin = new URL(process.env.UI_API_URL)
   expect(origin.hostname).toBe('127.0.0.1')
   vi.stubEnv('VITE_API_BASE_URL', '/api')
@@ -48,6 +48,7 @@ it.runIf(enabled)('requires online payment through the real API and preserves th
     }
     await button.trigger('click')
   }
+  await click('Каталог')
   await wait(() => text().includes('UI integration pizza'))
   const pizza = () => wrapper.findAll('article').find(card => card.text().includes('UI integration pizza'))
   expect(pizza().text()).toContain('UI integration pizza')
@@ -83,6 +84,7 @@ it.runIf(enabled)('requires online payment through the real API and preserves th
   }
   expect((await nativeFetch(`${origin.origin}/api/me`, { headers: browserHeaders() })).status).toBe(200)
   const oldHeaders = browserHeaders()
+  await click('Каталог')
   await wait(() => wrapper.findAll('article').length === 2)
   await wrapper.findAll('article').find(card => card.text().includes('UI integration pizza')).get('.product-purchase > button:not(.text-button)').trigger('click')
   await wait(() => text().includes('Товар добавлен'))
@@ -91,11 +93,8 @@ it.runIf(enabled)('requires online payment through the real API and preserves th
   await wait(() => wrapper.find('.cart-total .total').exists() && wrapper.get('.cart-total .total').text() === '25,00')
   await click('Оформить заказ')
   await wait(() => wrapper.find('[name=region]').exists())
-  await wait(() => text().includes('Онлайн-оплата временно недоступна'))
-  expect(wrapper.find('[name=payment_method]').exists()).toBe(false)
-  expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeDefined()
-  await wrapper.get('form').trigger('submit')
-  expect(responses.some(line => line.startsWith('POST /api/orders '))).toBe(false)
+  await wait(() => text().includes('Оформление без онлайн-оплаты'))
+  expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeUndefined()
 
   const headers = {
     ...browserHeaders(),
@@ -106,19 +105,18 @@ it.runIf(enabled)('requires online payment through the real API and preserves th
   const checkout = async (body, requestHeaders = headers) => nativeFetch(`${origin.origin}/api/orders`, {
     method: 'POST', headers: requestHeaders, body: JSON.stringify({ delivery_method: 'pickup', ...body }),
   })
-  const manual = await checkout({ payment_method: 'manual' })
-  expect(manual.status).toBe(422)
-  expect((await manual.json()).errors).toHaveProperty('payment_method')
   const withoutKey = { ...headers }
   delete withoutKey['Idempotency-Key']
-  const missingKey = await checkout({}, withoutKey)
+  const missingKey = await checkout({ payment_method: 'online' }, withoutKey)
   expect(missingKey.status).toBe(422)
   expect((await missingKey.json()).errors).toHaveProperty('checkout_key')
   expect((await checkout({ payment_method: 'online' })).status).toBe(503)
-  await click('Мои заказы')
-  await wait(() => text().includes('Заказов пока нет'))
+  await wrapper.get('[name=delivery_method]').setValue('pickup')
+  await wrapper.get('form').trigger('submit')
+  await wait(() => text().includes('Мои заказы') && text().includes('Подробнее о заказе №'))
+  expect(responses).toContain('POST /api/orders 201')
   await click('Корзина')
-  await wait(() => wrapper.find('.cart-total .total').exists() && wrapper.get('.cart-total .total').text() === '25,00')
+  await wait(() => text().includes('Корзина пуста'))
   await click('Выйти')
   await wait(() => text().includes('Вы вышли из аккаунта'))
   expect((await nativeFetch(`${origin.origin}/api/me`, { headers: oldHeaders })).status).toBe(401)

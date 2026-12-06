@@ -15,6 +15,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Validator;
 use Symfony\Component\HttpFoundation\Response;
 
 class ProductController extends Controller
@@ -85,6 +86,8 @@ class ProductController extends Controller
                     $validate['image_path'] = $imagePath;
                 }
 
+                $dimensions = $validate + $product->only(['category', 'weight', 'weight_g', 'volume_ml']);
+                Validator::make($dimensions, StoreProductRequest::measurementRules($dimensions['category']))->validate();
                 $product->update($validate);
 
                 return [$product, $oldImagePath];

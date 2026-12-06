@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Tests\Feature\Order;
 
 use App\Modules\Auth\Domain\Models\User;
+use App\Modules\Cart\Domain\Models\Cart;
+use App\Modules\Cart\Domain\Models\CartItem;
 use App\Modules\Order\Application\Jobs\SyncYooKassaPayment;
 use App\Modules\Order\Application\Services\OnlinePaymentService;
 use App\Modules\Order\Application\Services\PaymentService;
@@ -20,6 +22,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 final class YooKassaSyncTest extends TestCase
@@ -36,6 +39,7 @@ final class YooKassaSyncTest extends TestCase
     ): void {
         Log::spy();
         $payment = $this->attempt();
+        $cart = $this->reserveCart($payment);
         Http::fake([self::LIST_URL . '/provider-1' => Http::response($this->snapshot($payment, $remoteStatus))]);
 
         $this->artisan('payments:sync')->assertSuccessful();
@@ -50,6 +54,11 @@ final class YooKassaSyncTest extends TestCase
         self::assertEquals($orderStatus === OrderStatus::PAID ? now() : null, $payment->order->paid_at);
         if ($paymentStatus === PaymentStatus::PENDING) {
             self::assertEquals(now()->addMinutes(5), $payment->next_sync_at);
+            self::assertSame($payment->order_id, $cart->refresh()->checkout_order_id);
+            self::assertSame(2, $cart->items()->sole()->quantity);
+        } else {
+            self::assertNull($cart->refresh()->checkout_order_id);
+            $this->assertDatabaseCount('cart_items', 0);
         }
         if ($remoteStatus === 'waiting_for_capture') {
             Log::shouldHaveReceived('warning')->once()->with(
@@ -69,6 +78,35 @@ final class YooKassaSyncTest extends TestCase
         yield 'canceled' => ['canceled', PaymentStatus::CANCELED, OrderStatus::CREATED];
         yield 'pending' => ['pending', PaymentStatus::PENDING, OrderStatus::CREATED];
         yield 'waiting' => ['waiting_for_capture', PaymentStatus::PENDING, OrderStatus::CREATED];
+    }
+
+    #[TestWith(['pending'])]
+    #[TestWith(['waiting_for_capture'])]
+    public function test_first_nonterminal_snapshot_keeps_the_reservation_until_confirmed_cancellation(string $initialStatus): void
+    {
+        $payment = $this->attempt(null);
+        $cart = $this->reserveCart($payment);
+        $initial = $this->snapshot($payment, $initialStatus);
+        $canceled = $this->snapshot($payment, 'canceled');
+        Http::fake([
+            self::LIST_URL . '?*' => Http::response(['type' => 'list', 'items' => [$initial]]),
+            self::LIST_URL . '/provider-1' => Http::sequence()->push($initial)->push($canceled)->push($canceled),
+        ]);
+
+        $this->reconcile($payment, 'pending');
+        self::assertSame('provider-1', $payment->refresh()->provider_payment_id);
+        self::assertSame($payment->order_id, $cart->refresh()->checkout_order_id);
+        self::assertSame(2, $cart->items()->sole()->quantity);
+
+        $this->reconcile($payment, 'canceled');
+        self::assertSame(PaymentStatus::CANCELED, $payment->refresh()->status);
+        self::assertSame(OrderStatus::CREATED, $payment->order->status);
+        self::assertNull($cart->refresh()->checkout_order_id);
+        $this->assertDatabaseCount('cart_items', 0);
+
+        $newItem = CartItem::factory()->for($cart)->create();
+        $this->reconcile($payment, 'canceled');
+        self::assertTrue($cart->items()->sole()->is($newItem));
     }
 
     public function test_expired_attempt_is_found_using_all_pages_and_checked_by_id(): void
@@ -106,6 +144,7 @@ final class YooKassaSyncTest extends TestCase
     public function test_inconclusive_search_is_stopped_without_binding(string $scenario, int $requests): void
     {
         $payment = $this->attempt(null);
+        $cart = $this->reserveCart($payment);
         $candidate = $this->snapshot($payment, 'succeeded');
         $calls = 0;
         Http::fake(function () use ($scenario, $candidate, &$calls) {
@@ -126,6 +165,8 @@ final class YooKassaSyncTest extends TestCase
         self::assertSame(PaymentStatus::PENDING, $payment->status);
         self::assertNotNull($payment->sync_stopped_at);
         self::assertNull($payment->order->paid_at);
+        self::assertSame($payment->order_id, $cart->refresh()->checkout_order_id);
+        self::assertSame(2, $cart->items()->sole()->quantity);
         $this->assertDatabaseCount('payments', 1);
         Http::assertSentCount($requests);
     }
@@ -422,8 +463,8 @@ final class YooKassaSyncTest extends TestCase
     {
         yield ['unique', 'succeeded', 0];
         yield ['multiple', 'manual_review_required: multiple_candidates', 1];
-        yield ['missing_uuid', 'provider_payment_not_found', 1];
-        yield ['invalid_uuid', 'provider_payment_not_found', 1];
+        yield ['missing_uuid', 'manual_review_required: provider_state_unverified', 1];
+        yield ['invalid_uuid', 'manual_review_required: provider_state_unverified', 1];
     }
 
     public function test_known_provider_id_without_submission_timestamp_does_not_override_verification(): void
@@ -444,6 +485,7 @@ final class YooKassaSyncTest extends TestCase
     public function test_manual_pending_and_not_found_leave_the_attempt_stopped(): void
     {
         $payment = $this->attempt();
+        $cart = $this->reserveCart($payment);
         YooKassaPaymentSync::pause($payment->id, 'retries_exhausted');
         Http::fakeSequence(self::LIST_URL . '/provider-1')
             ->push($this->snapshot($payment, 'pending'))
@@ -455,8 +497,82 @@ final class YooKassaSyncTest extends TestCase
         self::assertSame(PaymentStatus::PENDING, $payment->refresh()->status);
         self::assertSame('retries_exhausted', $payment->sync_stop_reason);
         self::assertNull($payment->order->paid_at);
+        self::assertSame($payment->order_id, $cart->refresh()->checkout_order_id);
+        self::assertSame(2, $cart->items()->sole()->quantity);
         Http::assertSentCount(2);
         Http::assertNotSent(static fn (Request $request): bool => $request->method() !== 'GET');
+    }
+
+    public function test_absence_requires_provider_confirmation_and_atomic_closure_preserves_cart_items(): void
+    {
+        $payment = $this->attempt(null);
+        $cart = $this->reserveCart($payment);
+        Http::fake([
+            self::LIST_URL . '?*' => Http::response(['type' => 'list', 'items' => []]),
+            self::LIST_URL . '/provider-1' => Http::response($this->snapshot($payment, 'succeeded')),
+        ]);
+        $this->artisan('payments:sync')->assertSuccessful();
+        $this->workerOnce();
+        self::assertSame('candidate_missing', $payment->refresh()->sync_stop_reason);
+        self::assertSame($payment->order_id, $cart->refresh()->checkout_order_id);
+        self::assertSame(PaymentStatus::PENDING, $payment->status);
+        $this->reconcile($payment, 'manual_review_required: candidate_missing', 1);
+        $args = ['payment' => $payment->id, '--confirmed-absent' => 'SUPPORT-123'];
+        $this->artisan('payments:reconcile', $args)->expectsOutput('closed_absent')->assertSuccessful();
+        $this->artisan('payments:reconcile', $args)->expectsOutput('closed_absent')->assertSuccessful();
+        self::assertSame('SUPPORT-123', $payment->refresh()->absence_confirmation);
+        self::assertNull($cart->refresh()->checkout_order_id);
+        $this->assertDatabaseCount('cart_items', 1);
+
+        $this->postJson('/api/webhooks/yookassa', [
+            'type' => 'notification', 'event' => 'payment.succeeded', 'object' => ['id' => 'provider-1'],
+        ])->assertOk();
+        self::assertSame(PaymentStatus::CANCELED, $payment->refresh()->status);
+        self::assertSame(OrderStatus::CANCELLED, $payment->order->status);
+        self::assertNull($payment->order->paid_at);
+        $this->assertDatabaseCount('payments', 1);
+        $this->actingAs($payment->order->user, 'api');
+        $this->postJson('/api/orders/' . $payment->order_id . '/payments/' . $payment->id . '/retry')->assertConflict();
+        $this->getJson('/api/orders/' . $payment->order_id)->assertOk()->assertJsonPath('payment.retry_url', null);
+        config(['yookassa.mode' => 'disabled']);
+        $this->postJson('/api/orders', ['delivery_method' => 'pickup'])->assertCreated();
+        Http::assertNotSent(static fn (Request $request): bool => $request->method() !== 'GET');
+    }
+
+    public function test_webhook_that_arrives_during_absence_search_wins_before_closure(): void
+    {
+        $payment = $this->attempt(null);
+        Http::fake([
+            self::LIST_URL . '?*' => function () {
+                $this->postJson('/api/webhooks/yookassa', [
+                    'type' => 'notification', 'event' => 'payment.succeeded', 'object' => ['id' => 'provider-1'],
+                ])->assertOk();
+
+                return Http::response(['type' => 'list', 'items' => []]);
+            },
+            self::LIST_URL . '/provider-1' => Http::response($this->snapshot($payment, 'succeeded')),
+        ]);
+
+        $this->artisan('payments:reconcile', ['payment' => $payment->id, '--confirmed-absent' => 'SUPPORT-123'])
+            ->expectsOutput('manual_review_required: provider_state_unverified')->assertFailed();
+        self::assertSame(PaymentStatus::SUCCEEDED, $payment->refresh()->status);
+        self::assertSame(OrderStatus::PAID, $payment->order->status);
+        self::assertNull($payment->absence_confirmation);
+    }
+
+    public function test_absence_cannot_be_confirmed_using_another_shop_or_incomplete_data(): void
+    {
+        $payment = $this->attempt(null);
+        Http::fake([self::LIST_URL . '?*' => Http::response(['type' => 'list', 'items' => [['id' => 'legacy']]])]);
+        $args = ['payment' => $payment->id, '--confirmed-absent' => 'SUPPORT-123'];
+        config(['yookassa.shop_id' => '99999']);
+        $this->artisan('payments:reconcile', $args)->expectsOutput('provider_error: api.order.payment_configuration')->assertFailed();
+        Http::assertNothingSent();
+
+        config(['yookassa.shop_id' => '12345']);
+        $this->artisan('payments:reconcile', $args)->expectsOutput('manual_review_required: search_incomplete')->assertFailed();
+        self::assertSame(PaymentStatus::PENDING, $payment->refresh()->status);
+        self::assertNull($payment->absence_confirmation);
     }
 
     protected function setUp(): void
@@ -513,6 +629,20 @@ final class YooKassaSyncTest extends TestCase
         $payment->save();
 
         return $payment;
+    }
+
+    private function reserveCart(Payment $payment): Cart
+    {
+        $cart = Cart::factory()->create(['user_id' => $payment->order->user_id, 'checkout_order_id' => $payment->order_id]);
+        $item = CartItem::factory()->for($cart)->create();
+        $payment->order->items()->create([
+            'product_id' => $item->product_id,
+            'product_name' => $item->product->name,
+            'quantity' => $item->quantity,
+            'price' => $item->product->price,
+        ]);
+
+        return $cart;
     }
 
     private function snapshot(Payment $payment, string $status): array

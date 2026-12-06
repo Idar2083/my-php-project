@@ -10,7 +10,7 @@ use OpenApi\Attributes as OA;
     schema: 'CreateOrderRequest',
     required: ['delivery_method'],
     properties: [
-        new OA\Property(property: 'payment_method', type: 'string', default: 'online', enum: ['online']),
+        new OA\Property(property: 'payment_method', type: 'string', enum: ['online', 'manual']),
         new OA\Property(property: 'region', type: 'string', maxLength: 255, minLength: 1),
         new OA\Property(property: 'city', type: 'string', maxLength: 255, minLength: 1),
         new OA\Property(property: 'street', type: 'string', maxLength: 255, minLength: 1),
@@ -77,7 +77,7 @@ use OpenApi\Attributes as OA;
 )]
 #[OA\Schema(
     schema: 'CreateOrderResponse',
-    required: ['data', 'payment'],
+    required: ['data'],
     properties: [
         new OA\Property(property: 'data', ref: '#/components/schemas/CreatedOrder'),
         new OA\Property(property: 'payment', ref: '#/components/schemas/OnlinePaymentAttempt'),

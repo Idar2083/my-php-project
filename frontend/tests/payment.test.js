@@ -86,6 +86,23 @@ it('blocks checkout when online payment is unavailable', async () => {
   expect(fetch.mock.calls.filter(([url]) => url === '/api/orders')).toHaveLength(0)
 })
 
+it('places an unpaid order only when manual checkout is explicitly available', async () => {
+  const manual = { ...order, payment_method: 'manual', paid_at: null }
+  const fetch = mountShop(url => {
+    if (url === '/api/orders/checkout-options') return reply({ online_payment_available: false, manual_checkout_available: true })
+    if (url === '/api/orders') return reply({ data: manual }, 201)
+    if (url.startsWith('/api/orders?')) return reply({ data: [manual] })
+  })
+  await startOnlineCheckout()
+  expect(wrapper.text()).toContain('Оформление без онлайн-оплаты')
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.get('h1').text()).toBe('Мои заказы')
+  expect(wrapper.text()).toContain('Заказ №9 оформлен')
+  expect(JSON.parse(fetch.mock.calls.find(([url]) => url === '/api/orders')[1].body).payment_method).toBe('manual')
+  expect(redirectToPayment).not.toHaveBeenCalled()
+})
+
 it('does not accept a checkout response without a payment attempt', async () => {
   mountShop(url => url === '/api/orders' ? reply({ data: order }, 201) : undefined)
   await startOnlineCheckout()

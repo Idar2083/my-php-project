@@ -1,0 +1,22 @@
+log_format checkout '$remote_addr [$time_iso8601] $request_method $uri $status';
+server {
+    listen 443 ssl;
+    server_name ${STAND_HOST};
+    ssl_certificate /etc/nginx/stand-tls/fullchain.pem;
+    ssl_certificate_key /etc/nginx/stand-tls/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    access_log /var/log/nginx/access.log checkout;
+    resolver 127.0.0.11 valid=30s;
+    root /usr/share/nginx/html;
+    allow ${STAND_TESTER_CIDR};
+    deny all;
+
+    location = /api/webhooks/yookassa {
+        allow all;
+        limit_except POST { deny all; }
+        include /etc/nginx/laravel-api.conf;
+    }
+    location ^~ /api/ { include /etc/nginx/laravel-api.conf; }
+    location /assets/ { try_files $uri =404; }
+    location / { try_files $uri /index.html; }
+}

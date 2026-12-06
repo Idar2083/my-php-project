@@ -34,7 +34,7 @@ final class PaymentCreationResource extends JsonResource
             'resume_url' => $canResume
                 ? route('orders.payments.resume', $parameters, false)
                 : null,
-            'retry_url' => $actionsAllowed && $payment->status === PaymentStatus::CANCELED
+            'retry_url' => $actionsAllowed && $payment->status === PaymentStatus::CANCELED && $payment->absence_confirmation === null
                 ? route('orders.payments.retry', $parameters, false)
                 : null,
             'error' => $error === null ? null : ['code' => $error, 'message' => __($error)],

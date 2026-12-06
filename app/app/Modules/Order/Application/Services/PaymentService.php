@@ -76,7 +76,6 @@ class PaymentService
                 return $payment;
             }
 
-            $firstProviderState = $payment->provider_payment_id === null;
             $syncedAt = now();
             $payment->provider_payment_id = $providerPaymentId;
             $payment->status = $status;
@@ -84,7 +83,7 @@ class PaymentService
             $payment->confirmation_url = $status === PaymentStatus::PENDING ? $confirmationUrl : null;
             $payment->save();
 
-            if ($firstProviderState) {
+            if ($status === PaymentStatus::SUCCEEDED || $status === PaymentStatus::CANCELED) {
                 self::completeCartCheckout($order);
             }
 
@@ -113,7 +112,7 @@ class PaymentService
         }
 
         // Catalog deletion can cascade to cart items without going through CartService.
-        if ($cart->items()->count() === $order->items()->count()) {
+        if (!$cart->checkout_modified && $cart->items()->count() === $order->items()->count()) {
             $cart->items()->delete();
         }
 

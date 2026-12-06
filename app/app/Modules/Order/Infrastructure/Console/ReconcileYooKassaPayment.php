@@ -12,7 +12,7 @@ use Illuminate\Console\Command;
 
 final class ReconcileYooKassaPayment extends Command
 {
-    protected $signature = 'payments:reconcile {payment : Local payments.id}';
+    protected $signature = 'payments:reconcile {payment : Local payments.id} {--confirmed-absent= : Reference of provider confirmation that this attempt never created a payment}';
 
     protected $description = 'Verify an existing test YooKassa payment using read-only provider requests';
 
@@ -41,8 +41,15 @@ final class ReconcileYooKassaPayment extends Command
             return self::FAILURE;
         }
 
+        $confirmation = $this->option('confirmed-absent');
+        if ($confirmation !== null && preg_match('/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/D', $confirmation) !== 1) {
+            $this->error('invalid_confirmation_reference');
+
+            return self::INVALID;
+        }
+
         try {
-            $result = $sync->reconcile($payment);
+            $result = $sync->reconcile($payment, $confirmation);
         } catch (TranslatableException $exception) {
             $this->error('provider_error: ' . $exception->translationKey());
 
@@ -56,8 +63,8 @@ final class ReconcileYooKassaPayment extends Command
         $this->line(sprintf('payment=%d order=%d', $payment->id, $payment->order_id));
 
         return match ($result) {
-            'succeeded', 'canceled', 'pending' => $this->report($result, self::SUCCESS),
-            'provider_not_found', 'candidate_missing' => $this->report('provider_payment_not_found', self::FAILURE),
+            'succeeded', 'canceled', 'pending', 'closed_absent' => $this->report($result, self::SUCCESS),
+            'provider_not_found' => $this->report('provider_payment_not_found', self::FAILURE),
             default => $this->report('manual_review_required: ' . $result, self::FAILURE),
         };
     }

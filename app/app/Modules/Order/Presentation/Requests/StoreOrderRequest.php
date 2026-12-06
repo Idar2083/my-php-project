@@ -13,10 +13,12 @@ class StoreOrderRequest extends ApiRequest
      */
     public function rules(): array
     {
+        $disabled = config('yookassa.mode') === 'disabled';
+
         return [
-            'checkout_key' => ['required', 'uuid'],
+            'checkout_key' => [$disabled && $this->input('payment_method') !== 'online' ? 'nullable' : 'required', 'uuid'],
             'checkout_cart' => ['nullable', 'string', 'max:2048'],
-            'payment_method' => ['sometimes', 'required', 'in:online'],
+            'payment_method' => ['sometimes', 'required', $disabled ? 'in:manual,online' : 'in:online'],
             'region' => ['exclude_if:delivery_method,pickup', 'required', 'string', 'max:255'],
             'city' => ['exclude_if:delivery_method,pickup', 'required', 'string', 'max:255'],
             'street' => ['exclude_if:delivery_method,pickup', 'required', 'string', 'max:255'],
@@ -37,11 +39,11 @@ class StoreOrderRequest extends ApiRequest
         ] + parent::validationData();
     }
 
-    public function checkoutKey(): string
+    public function checkoutKey(): ?string
     {
-        /** @var string $key */
+        /** @var ?string $key */
         $key = $this->validated('checkout_key');
 
-        return strtolower($key);
+        return $key === null ? null : strtolower($key);
     }
 }

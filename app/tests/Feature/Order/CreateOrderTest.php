@@ -9,6 +9,7 @@ use App\Modules\Cart\Domain\Models\Cart;
 use App\Modules\Cart\Domain\Models\CartItem;
 use App\Modules\Catalog\Domain\Models\Product;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Tests\Support\FakesYooKassaCheckout;
 use Tests\TestCase;
@@ -28,8 +29,10 @@ final class CreateOrderTest extends TestCase
             price: 500,
         );
 
-        $this->createOrder()
-            ->assertCreated();
+        $item = CartItem::query()->sole();
+        $response = $this->createOrder()
+            ->assertCreated()
+            ->assertJsonPath('payment.status', 'pending');
 
         $this->assertDatabaseHas('orders', [
             'user_id' => $this->user->id,
@@ -51,7 +54,15 @@ final class CreateOrderTest extends TestCase
             'price' => 500,
         ]);
 
-        $this->assertDatabaseCount('cart_items', 0);
+        $this->withHeader('Idempotency-Key', (string) Str::uuid());
+        $this->createOrder()->assertUnprocessable()
+            ->assertJsonPath('errors.cart.0', __('api.order.checkout_cart_reserved'));
+
+        $this->assertDatabaseHas('carts', ['id' => $item->cart_id, 'checkout_order_id' => $response->json('data.id')]);
+        $this->assertDatabaseCount('cart_items', 1);
+        $this->assertDatabaseHas('cart_items', ['id' => $item->id, 'cart_id' => $item->cart_id, 'product_id' => $product->id, 'quantity' => 2]);
+        $this->assertDatabaseCount('orders', 1);
+        $this->assertDatabaseCount('payments', 1);
     }
 
     public function test_order_total_is_calculated_from_multiple_products(): void

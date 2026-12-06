@@ -22,6 +22,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $creation_body
  * @property string|null $merchant_fingerprint
  * @property string|null $confirmation_url
+ * @property string|null $absence_confirmation
  * @property Carbon|null $first_submitted_at
  * @property Carbon|null $submission_locked_until
  * @property Carbon|null $last_synced_at

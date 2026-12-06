@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace App\Modules\Catalog\Infrastructure\Storage;
 
+use Aws\S3\Exception\S3Exception;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use League\Flysystem\UnableToReadFile;
 
 final class ProductImageStorage
 {
@@ -40,13 +42,21 @@ final class ProductImageStorage
     /** @return resource|null */
     public function readStream(string $path)
     {
-        if (!$this->isProductImagePath($path) || !Storage::disk(self::DISK)->exists($path)) {
+        if (!$this->isProductImagePath($path)) {
             return null;
         }
 
-        $stream = Storage::disk(self::DISK)->readStream($path);
+        // Laravel may suppress UnableToReadFile when the disk has throw=false.
+        try {
+            return Storage::disk(self::DISK)->getDriver()->readStream($path);
+        } catch (UnableToReadFile $exception) {
+            $cause = $exception->getPrevious();
+            if ($cause instanceof S3Exception && $cause->getAwsErrorCode() === 'NoSuchKey') {
+                return null;
+            }
 
-        return is_resource($stream) ? $stream : null;
+            throw $exception;
+        }
     }
 
     public function delete(string $path): bool

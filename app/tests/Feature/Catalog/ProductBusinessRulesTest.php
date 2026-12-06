@@ -97,6 +97,21 @@ final class ProductBusinessRulesTest extends TestCase
         $this->postJson('/api/cart/items', ['product_id' => $second->id, 'quantity' => 1])->assertOk();
     }
 
+    public function test_category_and_dimensions_are_validated_against_the_locked_product(): void
+    {
+        $product = Product::factory()->create(['category' => 'drink', 'weight' => null, 'volume_ml' => 330]);
+        $url = '/api/products/' . $product->id;
+        $this->putJson($url, ['description' => 'Cold'])->assertOk()->assertJsonPath('data.volume_ml', 330);
+        $this->putJson($url, ['volume_ml' => null])->assertUnprocessable()->assertJsonValidationErrors('volume_ml');
+        $this->putJson($url, ['category' => 'pizza', 'weight_g' => 500])->assertUnprocessable()->assertJsonValidationErrors('volume_ml');
+        $this->putJson($url, ['category' => 'pizza', 'weight_g' => 500, 'volume_ml' => null])->assertOk();
+        $this->putJson($url, ['category' => 'drink', 'volume_ml' => 500])->assertUnprocessable()->assertJsonValidationErrors('weight_g');
+        $this->putJson($url, ['weight' => 0.5])->assertUnprocessable()->assertJsonValidationErrors('weight');
+        $this->putJson($url, ['weight_g' => null, 'weight' => 0.5])->assertOk();
+        $this->putJson($url, ['category' => 'drink', 'volume_ml' => 250])->assertOk()->assertJsonPath('data.weight', '0.500');
+        $this->putJson($url, ['weight' => null])->assertOk()->assertJsonPath('data.volume_ml', 250);
+    }
+
     protected function setUp(): void
     {
         parent::setUp();

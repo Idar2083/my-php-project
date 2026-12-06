@@ -58,7 +58,11 @@ final class OnlineCheckoutTest extends TestCase
         self::assertSame($this->checkoutKey, $payment->order->checkout_key);
         self::assertSame($payment->id, $response->json('payment.id'));
         self::assertSame($payment->order_id, $response->json('payment.order_id'));
-        $this->assertDatabaseCount('cart_items', 0);
+        self::assertSame($payment->order_id, Cart::query()->sole()->checkout_order_id);
+        self::assertSame(2, CartItem::query()->sole()->quantity);
+
+        $this->postJson('/api/orders', self::ADDRESS, ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertUnprocessable()->assertJsonValidationErrors('cart');
 
         Http::assertSent(function (Request $request) use ($payment): bool {
             self::assertSame('POST', $request->method());
@@ -107,6 +111,7 @@ final class OnlineCheckoutTest extends TestCase
         self::assertNull($payment->provider_payment_id);
         self::assertNotNull($payment->first_submitted_at);
         self::assertNull($payment->submission_locked_until);
+        self::assertSame($payment->order_id, Cart::query()->sole()->checkout_order_id);
         $this->assertDatabaseCount('cart_items', 1);
         self::assertSame(2, CartItem::query()->sole()->quantity);
         $this->assertDatabaseCount('order_items', 1);
@@ -120,7 +125,8 @@ final class OnlineCheckoutTest extends TestCase
         self::assertSame($requests[0], $requests[1]);
         $this->assertDatabaseCount('orders', 1);
         $this->assertDatabaseCount('payments', 1);
-        $this->assertDatabaseCount('cart_items', 0);
+        self::assertSame($payment->order_id, Cart::query()->sole()->checkout_order_id);
+        self::assertSame(2, CartItem::query()->sole()->quantity);
     }
 
     public static function uncertainFailures(): iterable
@@ -160,9 +166,20 @@ final class OnlineCheckoutTest extends TestCase
     public function test_changes_to_the_retained_cart_survive_payment_recovery(): void
     {
         $requests = 0;
-        Http::fake([self::PROVIDER_URL => static function (Request $request) use (&$requests) {
-            return ++$requests === 1 ? Http::response([], 503) : self::creationResponse($request, self::providerPayment());
-        }]);
+        Http::fake([
+            self::PROVIDER_URL => static function (Request $request) use (&$requests) {
+                return ++$requests === 1 ? Http::response([], 503) : self::creationResponse($request, self::providerPayment());
+            },
+            self::PROVIDER_URL . '/provider-payment' => static function () {
+                $payment = Payment::query()->sole();
+
+                return Http::response(self::providerPayment([
+                    'status' => 'succeeded',
+                    'paid' => true,
+                    'metadata' => json_decode($payment->creation_body, true, flags: JSON_THROW_ON_ERROR)['metadata'],
+                ]));
+            },
+        ]);
         $result = $this->checkout()->assertCreated();
         $original = CartItem::query()->sole();
         $newProduct = Product::factory()->create(['category' => $original->product->category]);
@@ -170,6 +187,8 @@ final class OnlineCheckoutTest extends TestCase
         $this->putJson('/api/cart/items/' . $original->id, ['quantity' => 3])->assertOk();
         $this->postJson('/api/cart/items', ['product_id' => $newProduct->id, 'quantity' => 1])->assertSuccessful();
 
+        $this->postJson('/api/orders', self::ADDRESS, ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertUnprocessable()->assertJsonValidationErrors('cart');
         $this->checkout()->assertOk()
             ->assertJsonPath('data.id', $result->json('data.id'))
             ->assertJsonPath('payment.id', $result->json('payment.id'))
@@ -179,7 +198,19 @@ final class OnlineCheckoutTest extends TestCase
         $this->assertDatabaseCount('cart_items', 2);
         self::assertSame(3, $original->refresh()->quantity);
         self::assertSame(2, Order::query()->sole()->items()->sole()->quantity);
+        self::assertSame($result->json('data.id'), Cart::query()->sole()->checkout_order_id);
+        $this->postJson('/api/orders', self::ADDRESS, ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertUnprocessable()->assertJsonValidationErrors('cart');
         Http::assertSentCount(2);
+
+        $this->postJson('/api/webhooks/yookassa', [
+            'type' => 'notification', 'event' => 'payment.succeeded', 'object' => ['id' => 'provider-payment'],
+        ])->assertOk();
+        self::assertNull(Cart::query()->sole()->checkout_order_id);
+        $this->assertDatabaseCount('cart_items', 2);
+        self::assertSame(3, $original->refresh()->quantity);
+        self::assertNotNull(Order::query()->sole()->paid_at);
+        Http::assertSentCount(3);
     }
 
     public function test_first_verified_webhook_completes_the_checkout_and_duplicates_preserve_new_cart_items(): void
@@ -266,6 +297,7 @@ final class OnlineCheckoutTest extends TestCase
         }]);
         $checkout = $this->checkout()->assertCreated()->assertJsonPath('payment.status', 'canceled');
         $first = Payment::query()->sole();
+        self::assertNull(Cart::query()->sole()->checkout_order_id);
 
         $firstRetry = $this->postJson($checkout->json('payment.retry_url'))->assertOk()
             ->assertJsonPath('data.confirmation_url', self::CONFIRMATION_URL);
@@ -340,6 +372,37 @@ final class OnlineCheckoutTest extends TestCase
         $this->checkout()->assertServiceUnavailable();
         $this->assertDatabaseCount('orders', 0);
         $this->assertDatabaseCount('payments', 0);
+        $this->assertDatabaseCount('cart_items', 1);
+        Http::assertNothingSent();
+    }
+
+    public function test_disabled_checkout_preserves_legacy_contract_and_creates_no_payment(): void
+    {
+        config(['yookassa.mode' => 'disabled']);
+        $this->app->instance('env', 'production');
+        $this->getJson('/api/orders/checkout-options')->assertOk()
+            ->assertJsonPath('online_payment_available', false)->assertJsonPath('manual_checkout_available', true);
+        $this->postJson('/api/orders', self::ADDRESS + ['payment_method' => 'online'])
+            ->assertUnprocessable()->assertJsonValidationErrors('checkout_key');
+        $this->checkout(['payment_method' => 'online'])->assertServiceUnavailable();
+
+        $this->postJson('/api/orders', self::ADDRESS)->assertCreated()
+            ->assertJsonPath('data.payment_method', 'manual')->assertJsonPath('data.status', 'created')
+            ->assertJsonPath('data.test_order', false)->assertJsonPath('data.paid_at', null)->assertJsonMissingPath('payment');
+        $this->assertDatabaseCount('cart_items', 0);
+        $this->assertDatabaseCount('payments', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_manual_checkout_with_a_key_replays_the_order_even_after_the_cart_changes(): void
+    {
+        config(['yookassa.mode' => 'disabled']);
+        $id = $this->checkout(['payment_method' => 'manual'])->assertCreated()->json('data.id');
+        $this->fillCart();
+        $this->checkout(['payment_method' => 'manual'])->assertOk()->assertJsonPath('data.id', $id)
+            ->assertJsonMissingPath('payment');
+        $this->checkout(['payment_method' => 'online'])->assertConflict();
+        $this->assertDatabaseCount('orders', 1);
         $this->assertDatabaseCount('cart_items', 1);
         Http::assertNothingSent();
     }
@@ -539,7 +602,9 @@ final class OnlineCheckoutTest extends TestCase
         $result = $this->checkout(['payment_method' => 'online'])->assertCreated();
         $this->fillCart();
         $this->checkout(['payment_method' => 'online'])->assertOk()->assertJsonPath('data.id', $result->json('data.id'));
-        $this->assertDatabaseCount('cart_items', 1);
+        $this->assertDatabaseCount('cart_items', 2);
+        self::assertSame(2, $item->refresh()->quantity);
+        self::assertSame($result->json('data.id'), Cart::query()->sole()->checkout_order_id);
         Http::assertSentCount(1);
     }
 

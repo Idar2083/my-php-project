@@ -54,6 +54,10 @@ class OrderController extends Controller
             $request->validated('payment_method'),
             $request->validated('checkout_cart'),
         );
+        if ($payment === null) {
+            return new OrderResource($order);
+        }
+
         $result = $this->onlinePayments->submit($payment);
         $order->refresh()->loadMissing('items.product');
 
@@ -92,6 +96,7 @@ class OrderController extends Controller
     public function checkoutOptions(): JsonResponse
     {
         return response()->json([
+            'manual_checkout_available' => config('yookassa.mode') === 'disabled',
             'online_payment_available' => $this->onlinePayments->isAvailable(),
             'pickup_address' => config('orders.pickup_address'),
         ]);

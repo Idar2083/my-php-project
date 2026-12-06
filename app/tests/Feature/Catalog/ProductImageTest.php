@@ -7,11 +7,17 @@ namespace Tests\Feature\Catalog;
 use App\Modules\Auth\Domain\Enums\UserRole;
 use App\Modules\Auth\Domain\Models\User;
 use App\Modules\Catalog\Domain\Models\Product;
+use Aws\Command;
+use Aws\S3\Exception\S3Exception;
+use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use League\Flysystem\FilesystemOperator;
+use League\Flysystem\UnableToReadFile;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
 
@@ -187,6 +193,32 @@ final class ProductImageTest extends TestCase
             'weight' => null,
             'volume_ml' => 330,
         ]);
+    }
+
+    #[DataProvider('storageErrors')]
+    public function test_image_read_distinguishes_missing_key_from_failed_get(?string $code, int $status): void
+    {
+        $path = 'product-images/550e8400-e29b-41d4-a716-446655440000.png';
+        $product = Product::factory()->create(['image_path' => $path]);
+        $driver = $this->createMock(FilesystemOperator::class);
+        $cause = $code === null ? new \RuntimeException('private detail')
+            : new S3Exception('private detail', new Command('GetObject'), ['code' => $code]);
+        $driver->expects(self::once())->method('readStream')->with($path)
+            ->willThrowException(UnableToReadFile::fromLocation($path, '', $cause));
+        $driver->expects(self::never())->method('fileExists');
+        $disk = $this->createMock(FilesystemAdapter::class);
+        $disk->method('getDriver')->willReturn($driver);
+        Storage::shouldReceive('disk')->once()->with('s3')->andReturn($disk);
+        $this->getJson(route('products.image', [$product->id, substr(hash('sha256', $path), 0, 16)]))
+            ->assertStatus($status)->assertDontSee('private detail');
+    }
+
+    public static function storageErrors(): iterable
+    {
+        yield 'missing object' => ['NoSuchKey', 404];
+        yield 'bucket unavailable' => ['NoSuchBucket', 503];
+        yield 'access denied' => ['AccessDenied', 503];
+        yield 'network failure' => [null, 503];
     }
 
     /** @return array<string, string|float> */

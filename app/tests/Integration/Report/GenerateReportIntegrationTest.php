@@ -188,14 +188,6 @@ final class GenerateReportIntegrationTest extends TestCase
             'queue.connections.rabbitmq.options.queue.reroute_failed' => true,
             'queue.connections.rabbitmq.options.queue.failed_exchange' => self::EXCHANGE,
             'queue.connections.rabbitmq.options.queue.failed_routing_key' => $this->queue . '.dlq',
-
-            'filesystems.disks.s3.driver' => 's3',
-            'filesystems.disks.s3.key' => (string) env('MINIO_ROOT_USER'),
-            'filesystems.disks.s3.secret' => (string) env('MINIO_ROOT_PASSWORD'),
-            'filesystems.disks.s3.region' => 'us-east-1',
-            'filesystems.disks.s3.bucket' => 'reports',
-            'filesystems.disks.s3.endpoint' => 'http://minio:9000',
-            'filesystems.disks.s3.use_path_style_endpoint' => true,
         ]);
 
         $this->declareTopology();
