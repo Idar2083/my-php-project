@@ -9,7 +9,7 @@ use OpenApi\Attributes as OA;
 #[OA\Post(
     path: '/api/orders',
     operationId: 'createOrder',
-    description: 'With the provider disabled, an unkeyed legacy request or explicit manual checkout creates an unpaid order. A keyed request without a method retains online intent. Online checkout always requires a UUID. Once an online attempt exists, provider failures are returned in payment.error and the same checkout can be replayed without another charge.',
+    description: 'When manual checkout is available to the buyer, an unkeyed legacy request or explicit manual checkout creates an unpaid order. A keyed request without a method retains online intent. Test online checkout requires a UUID and an eligible buyer. Once an online attempt exists, provider failures are returned in payment.error and the same checkout can be replayed without another charge.',
     summary: 'Create an order from the current cart',
     security: [['bearerAuth' => []]],
     requestBody: new OA\RequestBody(required: true, content: new OA\JsonContent(ref: '#/components/schemas/CreateOrderRequest', example: [
@@ -57,6 +57,7 @@ use OpenApi\Attributes as OA;
         new OA\Response(response: 200, description: 'Current attempt including any submission error.', content: new OA\JsonContent(ref: '#/components/schemas/OrderPaymentResponse')),
         new OA\Response(response: 401, description: 'Authentication required.'),
         new OA\Response(response: 404, description: 'The order or payment is unavailable to the caller.'),
+        new OA\Response(response: 503, description: 'Test online checkout is unavailable to the caller.'),
     ],
 )]
 #[OA\Post(
@@ -74,7 +75,7 @@ use OpenApi\Attributes as OA;
         new OA\Response(response: 401, description: 'Authentication required.'),
         new OA\Response(response: 404, description: 'The order or payment is unavailable to the caller.'),
         new OA\Response(response: 409, description: 'A replacement is unavailable for this attempt.'),
-        new OA\Response(response: 503, description: 'Test online checkout configuration is invalid.'),
+        new OA\Response(response: 503, description: 'Test online checkout is unavailable to the caller.'),
     ],
 )]
 #[OA\Get(
@@ -83,7 +84,7 @@ use OpenApi\Attributes as OA;
     security: [['bearerAuth' => []]],
     tags: ['Order'],
     responses: [
-        new OA\Response(response: 200, description: 'Available checkout modes. Both flags are false for invalid online configuration.', content: new OA\JsonContent(
+        new OA\Response(response: 200, description: 'Checkout methods currently available to the authenticated buyer.', content: new OA\JsonContent(
             required: ['manual_checkout_available', 'online_payment_available', 'pickup_address'],
             properties: [
                 new OA\Property(property: 'manual_checkout_available', type: 'boolean'),

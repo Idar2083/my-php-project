@@ -251,6 +251,7 @@ test('release Compose removes builds/frontend and preserves production runtime c
   assert.ok(init.entrypoint.at(-1).includes('mc admin policy attach'))
   const payments = compose(true, {
     YOOKASSA_ISOLATED_TEST_ENVIRONMENT: 'true', YOOKASSA_TEST_DATABASE_MARKER: 'fixture-marker', YOOKASSA_MODE: 'test', YOOKASSA_SHOP_ID: '12345', YOOKASSA_SECRET_KEY: 'test_compose_fixture',
+    YOOKASSA_DEMO_TEST_CHECKOUT: 'true', YOOKASSA_DEMO_TEST_USER_IDS: '123,456',
     YOOKASSA_API_BASE_URL: 'https://api.yookassa.ru', YOOKASSA_TIMEOUT: '35', YOOKASSA_CONNECT_TIMEOUT: '5',
     YOOKASSA_PUBLIC_BASE_URL: 'https://pizza.example', YOOKASSA_RETURN_URL: 'https://pizza.example/orders',
   })
@@ -258,11 +259,15 @@ test('release Compose removes builds/frontend and preserves production runtime c
   const paymentServices = JSON.parse(payments.stdout).services
   const yooKassaEnv = service => Object.fromEntries(Object.entries(service.environment).filter(([key]) => key.startsWith('YOOKASSA_')))
   assert.deepEqual(yooKassaEnv(paymentServices['report-scheduler']), yooKassaEnv(paymentServices.php))
-  assert.equal(Object.keys(yooKassaEnv(paymentServices.php)).length, 10)
+  assert.equal(Object.keys(yooKassaEnv(paymentServices.php)).length, 12)
   for (const name of ['php', 'report-scheduler']) {
     assert.equal(paymentServices[name].environment.YOOKASSA_TEST_DATABASE_MARKER, '')
     assert.equal(paymentServices[name].environment.APP_ENV, 'production')
     assert.equal(paymentServices[name].environment.YOOKASSA_ISOLATED_TEST_ENVIRONMENT, 'false')
+    assert.equal(paymentServices[name].environment.YOOKASSA_DEMO_TEST_CHECKOUT, 'true')
+    assert.equal(paymentServices[name].environment.YOOKASSA_DEMO_TEST_USER_IDS, '123,456')
+    assert.equal(release.services[name].environment.YOOKASSA_DEMO_TEST_CHECKOUT, 'false')
+    assert.equal(release.services[name].environment.YOOKASSA_DEMO_TEST_USER_IDS, '')
   }
   assert.deepEqual(yooKassaEnv(paymentServices['report-worker']), {})
   // Only the Compose bundle is present: no app/, frontend/, Dockerfiles or source mounts.

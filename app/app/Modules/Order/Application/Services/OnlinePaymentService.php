@@ -10,6 +10,7 @@ use App\Modules\Order\Domain\Enums\PaymentStatus;
 use App\Modules\Order\Domain\Models\DTO\AddressDto;
 use App\Modules\Order\Domain\Models\Order;
 use App\Modules\Order\Domain\Models\Payment;
+use App\Modules\Order\Domain\TestPaymentEnvironment;
 use App\Modules\Order\Infrastructure\Payments\YooKassaClient;
 use App\Shared\Application\Exceptions\TranslatableException;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -28,10 +29,10 @@ final class OnlinePaymentService
     ) {
     }
 
-    public function isAvailable(): bool
+    public function isAvailable(User $user): bool
     {
         try {
-            $this->provider->assertConfigured();
+            $this->assertSubmissionAllowed($user->id);
 
             return true;
         } catch (TranslatableException) {
@@ -43,11 +44,13 @@ final class OnlinePaymentService
     public function checkout(User $user, AddressDto $address, ?string $checkoutKey, ?string $paymentMethod = null, ?string $expectedCart = null): array
     {
         // A keyed request with no method is the original online checkout contract.
-        $manual = config('yookassa.mode') === 'disabled' && ($paymentMethod === 'manual' || ($paymentMethod === null && $checkoutKey === null));
+        $manual = $paymentMethod === 'manual' || ($paymentMethod === null && $checkoutKey === null);
         if ($checkoutKey === null) {
             if (!$manual) {
                 throw new \InvalidArgumentException('Online checkout requires an idempotency key.');
             }
+
+            $this->assertManualCheckoutAllowed($user->id);
 
             return [$this->orders->create($user, $address, $expectedCart), null];
         }
@@ -69,8 +72,10 @@ final class OnlinePaymentService
                 return [$order->load('items.product'), $manual ? null : $order->payments()->latest('id')->firstOrFail()];
             }
 
-            if (!$manual) {
-                $this->provider->assertConfigured();
+            if ($manual) {
+                $this->assertManualCheckoutAllowed($user->id);
+            } else {
+                $this->assertSubmissionAllowed($user->id);
             }
 
             $order = $this->orders->create($user, $address, $expectedCart, holdCart: !$manual);
@@ -94,6 +99,7 @@ final class OnlinePaymentService
                 ->lockForUpdate()
                 ->findOrFail($orderId);
             $payment = $order->payments()->findOrFail($paymentId);
+            $this->assertSubmissionAllowed($user->id);
 
             if (!$replaceCanceled) {
                 return $payment;
@@ -128,6 +134,8 @@ final class OnlinePaymentService
                     return [$payment, false];
                 }
 
+                $this->assertSubmissionAllowed($payment->order()->firstOrFail()->user_id);
+
                 if ($payment->needsReviewBeforeSubmission()) {
                     throw new TranslatableException('api.order.payment_retry_expired');
                 }
@@ -150,6 +158,7 @@ final class OnlinePaymentService
                 }
 
                 $payment->first_submitted_at ??= $now;
+                $payment->submission_started = true;
                 $payment->submission_locked_until = $lease;
                 $payment->save();
 
@@ -196,8 +205,6 @@ final class OnlinePaymentService
 
     private function prepareAttempt(Order $order, ?int $replaces = null): Payment
     {
-        $this->provider->assertConfigured();
-
         try {
             $payment = $this->payments->startAttempt($order->id, true);
         } catch (\DomainException) {
@@ -208,8 +215,25 @@ final class OnlinePaymentService
         $payment->creation_body = $snapshot['body'];
         $payment->merchant_fingerprint = $snapshot['fingerprint'];
         $payment->replaces_payment_id = $replaces;
+        $payment->submission_started = false;
         $payment->save();
 
         return $payment;
+    }
+
+    private function assertManualCheckoutAllowed(int $userId): void
+    {
+        if (!TestPaymentEnvironment::allowsManualCheckoutFor($userId)) {
+            throw new TranslatableException('api.order.payment_configuration', statusCode: 503);
+        }
+    }
+
+    private function assertSubmissionAllowed(int $userId): void
+    {
+        if (!TestPaymentEnvironment::allowsSubmissionFor($userId)) {
+            throw new TranslatableException('api.order.payment_configuration', statusCode: 503);
+        }
+
+        $this->provider->assertConfigured();
     }
 }

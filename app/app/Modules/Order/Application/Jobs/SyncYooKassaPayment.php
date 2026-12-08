@@ -66,7 +66,7 @@ final class SyncYooKassaPayment implements ShouldQueue
         $owned = $this->reservationQuery()->where('next_sync_at', $lease);
         try {
             $payment = $owned->where('status', PaymentStatus::PENDING)->first();
-            if ($payment !== null && TestPaymentEnvironment::allowsTestPayments() && config('yookassa.mode') === 'test') {
+            if ($payment !== null && TestPaymentEnvironment::allowsReconciliation() && config('yookassa.mode') === 'test') {
                 $sync->sync($payment);
             }
         } catch (\Throwable $exception) {

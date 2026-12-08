@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Modules\Order\Presentation\Resources;
 
+use App\Modules\Auth\Domain\Models\User;
 use App\Modules\Order\Domain\Enums\PaymentStatus;
 use App\Modules\Order\Domain\Models\Payment;
 use App\Modules\Order\Domain\TestPaymentEnvironment;
@@ -19,7 +20,9 @@ final class PaymentCreationResource extends JsonResource
         $payment = $result['payment'];
         $parameters = ['orderId' => $payment->order_id, 'paymentId' => $payment->id];
         $error = $result['error'];
-        $actionsAllowed = !$payment->test || TestPaymentEnvironment::allowsTestPayments();
+        $user = $request->user();
+        $actionsAllowed = $user instanceof User && config('yookassa.mode') === 'test'
+            && TestPaymentEnvironment::allowsSubmissionFor($user->id);
 
         $needsReview = $payment->needsReviewBeforeSubmission();
         $canResume = $actionsAllowed && $payment->status === PaymentStatus::PENDING && !$needsReview;

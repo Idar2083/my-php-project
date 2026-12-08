@@ -59,6 +59,10 @@ final class YooKassaClient
 
     public function create(Payment $payment): YooKassaPaymentSnapshot
     {
+        if ($payment->submission_started !== true || $payment->first_submitted_at === null) {
+            throw new TranslatableException('api.order.payment_configuration', statusCode: 503);
+        }
+
         $this->submissionTimeout($payment);
         $settings = $this->settings();
         $response = $this->request($settings, payment: $payment);
@@ -249,7 +253,7 @@ final class YooKassaClient
         $connect = filter_var(config('yookassa.connect_timeout'), FILTER_VALIDATE_INT);
 
         if (
-            !TestPaymentEnvironment::allowsTestPayments() || config('yookassa.mode') !== 'test'
+            !TestPaymentEnvironment::allowsReconciliation() || config('yookassa.mode') !== 'test'
             || (!is_string($shop) && !is_int($shop))
             || !ctype_digit((string) $shop)
             || !is_string($secret) || preg_match('/^test_[a-zA-Z0-9_-]+$/D', $secret) !== 1

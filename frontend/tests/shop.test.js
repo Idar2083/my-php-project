@@ -475,7 +475,7 @@ describe('buyer and administrator UI', () => {
     await click('Корзина')
     await click('Оформить заказ')
     expect(wrapper.find('[name=payment_method]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('Онлайн-оплата через YooKassa')
+    expect(wrapper.text()).toContain('Тестовая онлайн-оплата через YooKassa')
     for (const [name, token] of Object.entries({ region: 'address-level1', city: 'address-level2', street: 'address-line1', apartment: 'address-line2', postal_code: 'postal-code' })) {
       expect(wrapper.get(`[name=${name}]`).attributes('autocomplete')).toBe(token)
     }

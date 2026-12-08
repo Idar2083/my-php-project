@@ -12,7 +12,10 @@ use Illuminate\Console\Command;
 
 final class ReconcileYooKassaPayment extends Command
 {
-    protected $signature = 'payments:reconcile {payment : Local payments.id} {--confirmed-absent= : Reference of provider confirmation that this attempt never created a payment}';
+    protected $signature = 'payments:reconcile
+        {payment : Local payments.id}
+        {--confirmed-absent= : Reference of provider confirmation that this attempt never created a payment}
+        {--close-unsubmitted : Close an attempt only if local evidence proves submission never started}';
 
     protected $description = 'Verify an existing test YooKassa payment using read-only provider requests';
 
@@ -25,7 +28,7 @@ final class ReconcileYooKassaPayment extends Command
             return self::INVALID;
         }
 
-        if (!TestPaymentEnvironment::allowsTestPayments() || config('yookassa.mode') !== 'test') {
+        if (!TestPaymentEnvironment::allowsReconciliation() || config('yookassa.mode') !== 'test') {
             $this->error('manual_review_required: test_environment_required');
 
             return self::FAILURE;
@@ -33,6 +36,7 @@ final class ReconcileYooKassaPayment extends Command
 
         $payment = Payment::query()
             ->whereRelation('order', 'requires_online_payment', true)
+            ->whereRelation('order', 'test_order', true)
             ->where('test', true)
             ->find($id);
         if ($payment === null) {
@@ -42,6 +46,13 @@ final class ReconcileYooKassaPayment extends Command
         }
 
         $confirmation = $this->option('confirmed-absent');
+        $closeUnsubmitted = $this->option('close-unsubmitted') === true;
+        if ($closeUnsubmitted && $confirmation !== null) {
+            $this->error('conflicting_confirmation_options');
+
+            return self::INVALID;
+        }
+
         if ($confirmation !== null && preg_match('/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/D', $confirmation) !== 1) {
             $this->error('invalid_confirmation_reference');
 
@@ -49,7 +60,7 @@ final class ReconcileYooKassaPayment extends Command
         }
 
         try {
-            $result = $sync->reconcile($payment, $confirmation);
+            $result = $closeUnsubmitted ? $sync->closeUnsubmitted($payment) : $sync->reconcile($payment, $confirmation);
         } catch (TranslatableException $exception) {
             $this->error('provider_error: ' . $exception->translationKey());
 
@@ -63,7 +74,7 @@ final class ReconcileYooKassaPayment extends Command
         $this->line(sprintf('payment=%d order=%d', $payment->id, $payment->order_id));
 
         return match ($result) {
-            'succeeded', 'canceled', 'pending', 'closed_absent' => $this->report($result, self::SUCCESS),
+            'succeeded', 'canceled', 'pending', 'closed_absent', 'closed_unsubmitted' => $this->report($result, self::SUCCESS),
             'provider_not_found' => $this->report('provider_payment_not_found', self::FAILURE),
             default => $this->report('manual_review_required: ' . $result, self::FAILURE),
         };

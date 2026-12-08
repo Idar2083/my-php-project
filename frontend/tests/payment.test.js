@@ -63,6 +63,7 @@ afterEach(() => {
 it('creates the online order once and navigates to the provider without showing paid', async () => {
   const fetch = mountShop(url => url === '/api/orders' ? reply({ data: order, payment }, 201) : undefined)
   await startOnlineCheckout()
+  expect(wrapper.text()).toContain('Тестовая онлайн-оплата через YooKassa')
   await wrapper.get('form').trigger('submit')
   await flushPromises()
   const posts = fetch.mock.calls.filter(([url]) => url === '/api/orders')

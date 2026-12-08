@@ -35,7 +35,7 @@ const fields = [
         <fieldset :disabled="busy">
           <h2>Получение и оплата</h2>
           <p v-if="manualAvailable">Оформление без онлайн-оплаты</p>
-          <p v-else>Онлайн-оплата через YooKassa</p>
+          <p v-else>Тестовая онлайн-оплата через YooKassa. Деньги не списываются.</p>
           <p v-if="!onlineAvailable && !manualAvailable && !uncertain" class="notice warning" role="status">
             Онлайн-оплата временно недоступна. Вернитесь в корзину и попробуйте оформить заказ позже.
           </p>

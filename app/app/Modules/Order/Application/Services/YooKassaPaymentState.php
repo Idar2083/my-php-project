@@ -21,7 +21,7 @@ final class YooKassaPaymentState
 
     public function apply(YooKassaPaymentSnapshot $snapshot, ?string $event = null, ?int $expectedPayment = null): bool
     {
-        if (!TestPaymentEnvironment::allowsTestPayments() || !$snapshot->test) {
+        if (!TestPaymentEnvironment::allowsReconciliation() || !$snapshot->test) {
             return false;
         }
 

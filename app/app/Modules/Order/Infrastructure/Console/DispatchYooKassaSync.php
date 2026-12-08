@@ -22,7 +22,7 @@ final class DispatchYooKassaSync extends Command
 
     public function handle(): int
     {
-        if (!TestPaymentEnvironment::allowsTestPayments() || config('yookassa.mode') !== 'test') {
+        if (!TestPaymentEnvironment::allowsReconciliation() || config('yookassa.mode') !== 'test') {
             return self::SUCCESS;
         }
 
@@ -43,6 +43,7 @@ final class DispatchYooKassaSync extends Command
                 ->where('status', PaymentStatus::PENDING)
                 ->where('test', true)
                 ->whereRelation('order', 'requires_online_payment', true)
+                ->whereRelation('order', 'test_order', true)
                 ->whereNull('first_submitted_at')
                 ->whereNull('sync_stopped_at')
                 ->where('created_at', '<=', $now->copy()->subMinutes(YooKassaPaymentSync::SEARCH_WINDOW_MINUTES))
@@ -69,6 +70,8 @@ final class DispatchYooKassaSync extends Command
             $due = Payment::query()
                 ->where('status', PaymentStatus::PENDING)
                 ->where('test', true)
+                ->whereRelation('order', 'requires_online_payment', true)
+                ->whereRelation('order', 'test_order', true)
                 ->whereNotNull('merchant_fingerprint')
                 ->whereNull('sync_stopped_at')
                 ->where(static fn (Builder $query) => $query->whereNull('sync_queued_at')->orWhere('sync_queued_at', '<=', $now->copy()->subDay()))

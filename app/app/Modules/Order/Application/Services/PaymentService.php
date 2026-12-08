@@ -21,7 +21,7 @@ class PaymentService
             $order = Order::query()->lockForUpdate()->findOrFail($orderId);
 
             if (
-                ($test && !TestPaymentEnvironment::allowsTestPayments())
+                ($test && !TestPaymentEnvironment::allowsSubmissionFor($order->user_id))
                 || $test !== $order->test_order
                 || $order->status !== OrderStatus::CREATED
                 || $order->paid_at !== null
@@ -61,7 +61,7 @@ class PaymentService
             $payment = $order->payments()->lockForUpdate()->findOrFail($paymentId);
 
             if (
-                ($test && !TestPaymentEnvironment::allowsTestPayments())
+                ($test && !TestPaymentEnvironment::allowsReconciliation())
                 || $test !== $order->test_order
                 || trim($providerPaymentId) === ''
                 || ($payment->provider_payment_id !== null && $payment->provider_payment_id !== $providerPaymentId)

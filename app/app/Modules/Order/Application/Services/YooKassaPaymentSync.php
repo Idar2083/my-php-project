@@ -75,7 +75,7 @@ final class YooKassaPaymentSync
 
             [$providerId, $reason] = $this->findCandidate($payment, $submittedAt);
             if ($reason === 'candidate_missing' && $absenceConfirmation !== null) {
-                return $this->closeConfirmedAbsent($payment, $absenceConfirmation);
+                return $this->closeAbsent($payment, $absenceConfirmation);
             }
 
             if ($providerId === null) {
@@ -120,29 +120,46 @@ final class YooKassaPaymentSync
         }
     }
 
-    private function closeConfirmedAbsent(Payment $searched, string $confirmation): string
+    public function closeUnsubmitted(Payment $payment): string
     {
-        // HTTP search is complete. Recheck under the same locks used by webhooks and retry.
+        return $this->closeAbsent($payment, null);
+    }
+
+    private function closeAbsent(Payment $searched, ?string $confirmation): string
+    {
+        // Submission records its intent under the same payment lock before making a POST.
         return DB::transaction(static function () use ($searched, $confirmation): string {
             $order = Order::query()->lockForUpdate()->findOrFail($searched->order_id);
             $current = $order->payments()->lockForUpdate()->findOrFail($searched->id);
             if ($current->absence_confirmation !== null) {
-                return 'closed_absent';
+                return $current->sync_stop_reason === 'unsubmitted_confirmed' ? 'closed_unsubmitted' : 'closed_absent';
             }
 
             if (
                 !$order->test_order || !$order->requires_online_payment || $order->paid_at !== null || $order->status !== OrderStatus::CREATED
                 || $current->status !== PaymentStatus::PENDING || !$current->test || $current->provider_payment_id !== null
-                || $current->submission_locked_until?->isFuture() || !$current->first_submitted_at?->equalTo($searched->first_submitted_at)
+                || $current->submission_locked_until?->isFuture()
                 || $current->merchant_fingerprint !== $searched->merchant_fingerprint || $current->idempotency_key !== $searched->idempotency_key
                 || $order->payments()->whereKeyNot($current->id)->whereIn('status', [PaymentStatus::PENDING, PaymentStatus::SUCCEEDED])->exists()
             ) {
                 return 'provider_state_unverified';
             }
 
+            if ($confirmation === null) {
+                if (
+                    $current->submission_started !== false || $current->first_submitted_at !== null
+                    || $current->submission_locked_until !== null || $current->creation_body === null
+                    || $current->merchant_fingerprint === null || !Str::isUuid($current->idempotency_key)
+                ) {
+                    return 'submission_unverified';
+                }
+            } elseif (!$current->first_submitted_at?->equalTo($searched->first_submitted_at)) {
+                return 'provider_state_unverified';
+            }
+
             $current->status = PaymentStatus::CANCELED;
-            $current->absence_confirmation = $confirmation;
-            $current->sync_stop_reason = 'absence_confirmed';
+            $current->absence_confirmation = $confirmation ?? 'local_unsubmitted';
+            $current->sync_stop_reason = $confirmation === null ? 'unsubmitted_confirmed' : 'absence_confirmed';
             $current->sync_stopped_at = now();
             $current->sync_stop_error = null;
             $current->sync_queued_at = null;
@@ -155,7 +172,7 @@ final class YooKassaPaymentSync
             Cart::query()->where('user_id', $order->user_id)->where('checkout_order_id', $order->id)
                 ->lockForUpdate()->first()?->releaseCheckout();
 
-            return 'closed_absent';
+            return $confirmation === null ? 'closed_unsubmitted' : 'closed_absent';
         });
     }
 

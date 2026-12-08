@@ -23,6 +23,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $merchant_fingerprint
  * @property string|null $confirmation_url
  * @property string|null $absence_confirmation
+ * @property bool|null $submission_started
  * @property Carbon|null $first_submitted_at
  * @property Carbon|null $submission_locked_until
  * @property Carbon|null $last_synced_at
@@ -55,6 +56,7 @@ class Payment extends Model
             'amount' => 'decimal:2',
             'status' => PaymentStatus::class,
             'test' => 'boolean',
+            'submission_started' => 'boolean',
             'last_synced_at' => 'datetime',
             'first_submitted_at' => 'datetime',
             'submission_locked_until' => 'datetime',

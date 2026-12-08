@@ -106,11 +106,14 @@ class OrderService
      */
     public function getOrders(User $user, ?int $page = null): Collection|LengthAwarePaginator
     {
-        $query = $this->storefrontOrders(Order::query())
-            ->where('user_id', $user->id)
+        $query = Order::query()->where('user_id', $user->id)
             ->with('items.product')
             ->latest()
             ->orderByDesc('id');
+
+        if (!TestPaymentEnvironment::allowsReconciliation()) {
+            $query->where('test_order', false);
+        }
 
         // Explicit pagination is opt-in; preserve the legacy unpaginated response.
         return $page === null ? $query->get() : $query->paginate(perPage: 30, page: $page);
@@ -185,7 +188,7 @@ class OrderService
      */
     private function storefrontOrders(Builder $query): Builder
     {
-        return TestPaymentEnvironment::allowsTestPayments() ? $query : $query->where('test_order', false);
+        return TestPaymentEnvironment::allowsIsolatedTestPayments() ? $query : $query->where('test_order', false);
     }
 
     /**

@@ -16,6 +16,7 @@ use App\Modules\Order\Domain\Enums\PaymentStatus;
 use App\Modules\Order\Domain\Models\Order;
 use App\Modules\Order\Domain\Models\Payment;
 use App\Modules\Order\Infrastructure\Payments\YooKassaClient;
+use App\Modules\Report\Infrastructure\Persistence\ReportOrderItemQuery;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
@@ -397,6 +398,109 @@ final class YooKassaSyncTest extends TestCase
         $this->assertDatabaseCount('jobs', 0);
         $this->assertDatabaseCount('payments', 1);
         Http::assertNothingSent();
+    }
+
+    #[TestWith(['webhook'])]
+    #[TestWith(['worker'])]
+    public function test_demo_reconciliation_continues_after_the_buyer_list_is_emptied(string $source): void
+    {
+        $payment = $this->attempt();
+        $this->reserveCart($payment);
+        $this->app->instance('env', 'production');
+        config([
+            'app.debug' => false, 'app.url' => 'https://pizza.example',
+            'yookassa.demo_test_checkout' => true, 'yookassa.demo_test_user_ids' => '',
+        ]);
+        Http::fake([self::LIST_URL . '/provider-1' => Http::response($this->snapshot($payment, 'succeeded'))]);
+
+        if ($source === 'webhook') {
+            $this->postJson('/api/webhooks/yookassa', [
+                'type' => 'notification', 'event' => 'payment.succeeded', 'object' => ['id' => 'provider-1'],
+            ])->assertOk();
+        } else {
+            $this->artisan('payments:sync')->assertSuccessful();
+            $this->assertDatabaseCount('jobs', 1);
+            $this->workerOnce();
+        }
+
+        self::assertSame(PaymentStatus::SUCCEEDED, $payment->refresh()->status);
+        self::assertSame(OrderStatus::PAID, $payment->order->status);
+        self::assertNotNull($payment->order->paid_at);
+        self::assertFalse($payment->order->paymentAllowsStatusChange(OrderStatus::IN_PROCESS));
+        self::assertCount(0, (new ReportOrderItemQuery())->between(now()->startOfDay(), now()));
+        $this->actingAs(User::factory()->admin()->create(), 'api');
+        $this->getJson('/api/admin/orders')->assertOk()->assertJsonCount(0, 'data');
+        Http::assertSentCount(1);
+    }
+
+    public function test_operator_can_idempotently_close_an_attempt_proven_unsubmitted(): void
+    {
+        $payment = $this->attempt(null);
+        $payment->first_submitted_at = null;
+        $payment->submission_started = false;
+        $payment->save();
+        $cart = $this->reserveCart($payment);
+        $items = $cart->items()->pluck('quantity', 'id')->all();
+
+        $arguments = ['payment' => $payment->id, '--close-unsubmitted' => true];
+        $this->artisan('payments:reconcile', $arguments)->expectsOutput('closed_unsubmitted')->assertSuccessful();
+        $this->artisan('payments:reconcile', $arguments)->expectsOutput('closed_unsubmitted')->assertSuccessful();
+        self::assertSame('local_unsubmitted', $payment->refresh()->absence_confirmation);
+        self::assertSame(PaymentStatus::CANCELED, $payment->status);
+        self::assertSame(OrderStatus::CANCELLED, $payment->order->status);
+        self::assertNull($cart->refresh()->checkout_order_id);
+        self::assertSame($items, $cart->items()->pluck('quantity', 'id')->all());
+
+        app(OnlinePaymentService::class)->submit($payment);
+        Http::assertNothingSent();
+    }
+
+    public function test_expired_lease_and_missing_timestamp_do_not_prove_absence_of_submission(): void
+    {
+        $payment = $this->attempt(null);
+        $payment->first_submitted_at = null;
+        $payment->submission_started = false;
+        $payment->submission_locked_until = now()->subHour();
+        $payment->save();
+        $cart = $this->reserveCart($payment);
+
+        $arguments = ['payment' => $payment->id, '--close-unsubmitted' => true];
+        $this->artisan('payments:reconcile', $arguments)->expectsOutput('manual_review_required: submission_unverified')->assertFailed();
+        $payment->submission_locked_until = null;
+        $payment->submission_started = null;
+        $payment->save();
+        $this->artisan('payments:reconcile', $arguments)->expectsOutput('manual_review_required: submission_unverified')->assertFailed();
+        self::assertSame(PaymentStatus::PENDING, $payment->refresh()->status);
+        self::assertSame($payment->order_id, $cart->refresh()->checkout_order_id);
+        Http::assertNothingSent();
+    }
+
+    public function test_operator_cannot_close_an_attempt_after_submit_has_reserved_it(): void
+    {
+        $payment = $this->attempt(null);
+        $payment->first_submitted_at = null;
+        $payment->submission_started = false;
+        $payment->save();
+        $cart = $this->reserveCart($payment);
+        Http::fake([self::LIST_URL => function () use ($payment) {
+            $this->artisan('payments:reconcile', ['payment' => $payment->id, '--close-unsubmitted' => true])
+                ->expectsOutput('manual_review_required: provider_state_unverified')->assertFailed();
+            $this->travel(5)->minutes();
+            $this->artisan('payments:reconcile', ['payment' => $payment->id, '--close-unsubmitted' => true])
+                ->expectsOutput('manual_review_required: submission_unverified')->assertFailed();
+
+            return Http::response($this->snapshot($payment, 'pending') + [
+                'confirmation' => ['type' => 'redirect', 'confirmation_url' => 'https://yoomoney.ru/confirm/test'],
+            ]);
+        }]);
+
+        $result = app(OnlinePaymentService::class)->submit($payment);
+        self::assertNull($result['error']);
+        self::assertTrue($payment->refresh()->submission_started);
+        self::assertNotNull($payment->first_submitted_at);
+        self::assertSame('provider-1', $payment->provider_payment_id);
+        self::assertSame($payment->order_id, $cart->refresh()->checkout_order_id);
+        Http::assertSentCount(1);
     }
 
     public function test_manual_reconciliation_of_stopped_known_payment_is_idempotent(): void

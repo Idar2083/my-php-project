@@ -9,6 +9,7 @@ use App\Modules\Auth\Domain\Models\User;
 use App\Modules\Order\Application\Services\OnlinePaymentService;
 use App\Modules\Order\Application\Services\OrderService;
 use App\Modules\Order\Domain\Models\DTO\AddressDto;
+use App\Modules\Order\Domain\TestPaymentEnvironment;
 use App\Modules\Order\Presentation\Requests\IndexOrdersRequest;
 use App\Modules\Order\Presentation\Requests\StoreOrderRequest;
 use App\Modules\Order\Presentation\Requests\UpdateOrderStatusRequest;
@@ -93,11 +94,14 @@ class OrderController extends Controller
         return $resource;
     }
 
-    public function checkoutOptions(): JsonResponse
+    public function checkoutOptions(Request $request): JsonResponse
     {
+        /** @var User $user */
+        $user = $request->user();
+
         return response()->json([
-            'manual_checkout_available' => config('yookassa.mode') === 'disabled',
-            'online_payment_available' => $this->onlinePayments->isAvailable(),
+            'manual_checkout_available' => TestPaymentEnvironment::allowsManualCheckoutFor($user->id),
+            'online_payment_available' => $this->onlinePayments->isAvailable($user),
             'pickup_address' => config('orders.pickup_address'),
         ]);
     }

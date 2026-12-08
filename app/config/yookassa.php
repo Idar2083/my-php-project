@@ -7,6 +7,8 @@ $officialApiBaseUrl = 'https://api.yookassa.ru';
 return [
     'webhook_requests_per_minute' => 120,
     'mode' => env('YOOKASSA_MODE', 'disabled'),
+    'demo_test_checkout' => env('YOOKASSA_DEMO_TEST_CHECKOUT', false),
+    'demo_test_user_ids' => env('YOOKASSA_DEMO_TEST_USER_IDS', ''),
     'shop_id' => env('YOOKASSA_SHOP_ID', ''),
     'secret_key' => env('YOOKASSA_SECRET_KEY', ''),
     'isolated_test_environment' => env('YOOKASSA_ISOLATED_TEST_ENVIRONMENT', false),
