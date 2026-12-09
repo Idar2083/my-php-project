@@ -20,13 +20,13 @@ final class DispatchYooKassaSync extends Command
 
     protected $description = 'Queue bounded reconciliation of pending YooKassa payments';
 
-    public function handle(): int
+    public function handle(YooKassaPaymentSync $sync): int
     {
         if (!TestPaymentEnvironment::allowsReconciliation() || config('yookassa.mode') !== 'test') {
             return self::SUCCESS;
         }
 
-        $this->stopUnsubmittedAttempts();
+        $this->recoverUnsubmittedAttempts($sync);
 
         $capacity = max(0, 24 - Queue::connection('database')->size(SyncYooKassaPayment::QUEUE));
         $unknown = $this->dispatchBatch(true, min(2, $capacity));
@@ -35,9 +35,9 @@ final class DispatchYooKassaSync extends Command
         return self::SUCCESS;
     }
 
-    private function stopUnsubmittedAttempts(): void
+    private function recoverUnsubmittedAttempts(YooKassaPaymentSync $sync): void
     {
-        DB::transaction(static function (): void {
+        $payments = DB::transaction(static function (): array {
             $now = now();
             $payments = Payment::query()
                 ->where('status', PaymentStatus::PENDING)
@@ -45,18 +45,35 @@ final class DispatchYooKassaSync extends Command
                 ->whereRelation('order', 'requires_online_payment', true)
                 ->whereRelation('order', 'test_order', true)
                 ->whereNull('first_submitted_at')
-                ->whereNull('sync_stopped_at')
+                ->where(static fn (Builder $query) => $query->whereNull('sync_stopped_at')
+                    ->orWhere(static fn (Builder $stopped) => $stopped->where('sync_stop_reason', 'missing_first_submitted_at')
+                        ->where('submission_started', false)
+                        ->whereNull('provider_payment_id')
+                        ->whereNull('submission_locked_until')
+                        ->whereNotNull('creation_body')
+                        ->whereNotNull('merchant_fingerprint')))
                 ->where('created_at', '<=', $now->copy()->subMinutes(YooKassaPaymentSync::SEARCH_WINDOW_MINUTES))
                 ->where(static fn (Builder $query) => $query->whereNull('submission_locked_until')->orWhere('submission_locked_until', '<=', $now))
                 ->orderBy('id')
                 ->limit(10)
                 ->lock('FOR UPDATE SKIP LOCKED')
-                ->get(['id']);
+                ->get();
 
             foreach ($payments as $payment) {
-                YooKassaPaymentSync::pause($payment->id, 'missing_first_submitted_at');
+                if ($payment->sync_stopped_at === null) {
+                    YooKassaPaymentSync::pause($payment->id, 'missing_first_submitted_at');
+                }
             }
+
+            return $payments->all();
         });
+
+        // Closing locks the order before the payment. Release the batch's payment locks first.
+        foreach ($payments as $payment) {
+            if ($payment->submission_started === false) {
+                $sync->closeUnsubmitted($payment);
+            }
+        }
     }
 
     private function dispatchBatch(bool $unknown, int $limit): int

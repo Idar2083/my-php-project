@@ -2,9 +2,10 @@
 import RequestError from './RequestError.vue'
 import { formatAmount, totalAmount } from '../presentation.js'
 
-defineProps({ items: Array, busy: Boolean, error: Error, uncertain: Boolean, canReplay: Boolean, onlineAvailable: Boolean, manualAvailable: Boolean, pickupAddress: String, customer: Object })
+defineProps({ items: Array, busy: Boolean, error: Error, uncertain: Boolean, canReplay: Boolean, onlineAvailable: Boolean, manualAvailable: Boolean, paymentMethodAvailable: Boolean, pickupAddress: String, customer: Object })
 defineEmits(['submit', 'history', 'verify', 'cart', 'replay'])
 const address = defineModel({ type: Object, required: true })
+const paymentMethod = defineModel('paymentMethod', { type: String, required: true })
 const fields = [
   ['region', 'Регион', 'address-level1'], ['city', 'Город', 'address-level2'],
   ['street', 'Улица', 'address-line1'], ['house', 'Дом', 'off'],
@@ -34,8 +35,21 @@ const fields = [
       <form @submit.prevent="$emit('submit')" :aria-busy="busy">
         <fieldset :disabled="busy">
           <h2>Получение и оплата</h2>
-          <p v-if="manualAvailable">Оформление без онлайн-оплаты</p>
-          <p v-else>Тестовая онлайн-оплата через YooKassa. Деньги не списываются.</p>
+          <p v-if="uncertain && canReplay">
+            Выбранный способ оплаты — {{ paymentMethod === 'online' ? 'онлайн-оплата через ЮKassa (тестовый режим)' : 'без онлайн-оплаты' }}.
+          </p>
+          <fieldset v-else-if="!uncertain && (manualAvailable || onlineAvailable)" class="payment-methods">
+            <legend>Способ оплаты</legend>
+            <label v-if="manualAvailable">
+              <input v-model="paymentMethod" name="payment_method" type="radio" value="manual" />
+              Без онлайн-оплаты
+            </label>
+            <label v-if="onlineAvailable">
+              <input v-model="paymentMethod" name="payment_method" type="radio" value="online" />
+              Онлайн-оплата через ЮKassa (тестовый режим)
+            </label>
+          </fieldset>
+          <p v-if="!uncertain && paymentMethod === 'online' && onlineAvailable" class="muted">Деньги не списываются.</p>
           <p v-if="!onlineAvailable && !manualAvailable && !uncertain" class="notice warning" role="status">
             Онлайн-оплата временно недоступна. Вернитесь в корзину и попробуйте оформить заказ позже.
           </p>
@@ -58,7 +72,7 @@ const fields = [
               <p v-if="error?.fields?.[field]" :id="'checkout-' + field" class="field-error">{{ error.fields[field].join(' ') }}</p>
             </div>
           </div>
-          <button type="submit" :disabled="uncertain || (!onlineAvailable && !manualAvailable) || !items?.length">{{ busy ? 'Отправляем заказ…' : (manualAvailable ? 'Оформить заказ' : 'Перейти к оплате') }}</button>
+          <button type="submit" :disabled="uncertain || !paymentMethodAvailable || !items?.length">{{ busy ? 'Отправляем заказ…' : (paymentMethod === 'online' ? 'Перейти к оплате' : 'Оформить заказ') }}</button>
         </fieldset>
       </form>
       <button class="text-button" :disabled="busy" @click="$emit('cart')">Вернуться в корзину</button>
@@ -71,3 +85,8 @@ const fields = [
     </aside>
   </div>
 </template>
+
+<style scoped>
+.payment-methods label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.payment-methods input { width: auto; min-height: 0; padding: 0; }
+</style>

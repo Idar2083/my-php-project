@@ -46,7 +46,7 @@ final class YooKassaPaymentSync
     public function reconcile(Payment $payment, ?string $absenceConfirmation = null): string
     {
         if ($payment->absence_confirmation !== null) {
-            return 'closed_absent';
+            return $payment->sync_stop_reason === 'unsubmitted_confirmed' ? 'closed_unsubmitted' : 'closed_absent';
         }
 
         if (!$payment->test || $payment->merchant_fingerprint === null || !Str::isUuid($payment->idempotency_key)) {

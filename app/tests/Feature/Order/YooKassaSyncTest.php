@@ -378,6 +378,7 @@ final class YooKassaSyncTest extends TestCase
         $payment = $this->attempt(null);
         $payment->first_submitted_at = null;
         $payment->save();
+        $cart = $this->reserveCart($payment);
 
         $this->artisan('payments:sync')->assertSuccessful();
         self::assertNull($payment->refresh()->sync_stopped_at);
@@ -395,6 +396,7 @@ final class YooKassaSyncTest extends TestCase
         self::assertNull($payment->provider_payment_id);
         self::assertSame(PaymentStatus::PENDING, $payment->status);
         self::assertNull($payment->order->paid_at);
+        self::assertSame($payment->order_id, $cart->refresh()->checkout_order_id);
         $this->assertDatabaseCount('jobs', 0);
         $this->assertDatabaseCount('payments', 1);
         Http::assertNothingSent();
@@ -402,14 +404,14 @@ final class YooKassaSyncTest extends TestCase
 
     #[TestWith(['webhook'])]
     #[TestWith(['worker'])]
-    public function test_demo_reconciliation_continues_after_the_buyer_list_is_emptied(string $source): void
+    public function test_demo_reconciliation_keeps_paid_test_orders_out_of_fulfillment_and_reports(string $source): void
     {
         $payment = $this->attempt();
         $this->reserveCart($payment);
         $this->app->instance('env', 'production');
         config([
             'app.debug' => false, 'app.url' => 'https://pizza.example',
-            'yookassa.demo_test_checkout' => true, 'yookassa.demo_test_user_ids' => '',
+            'yookassa.demo_test_checkout' => true,
         ]);
         Http::fake([self::LIST_URL . '/provider-1' => Http::response($this->snapshot($payment, 'succeeded'))]);
 
@@ -433,7 +435,10 @@ final class YooKassaSyncTest extends TestCase
         Http::assertSentCount(1);
     }
 
-    public function test_operator_can_idempotently_close_an_attempt_proven_unsubmitted(): void
+    #[TestWith(['operator'])]
+    #[TestWith(['background'])]
+    #[TestWith(['previously_stopped'])]
+    public function test_proven_unsubmitted_attempt_is_closed_and_cannot_be_reopened(string $source): void
     {
         $payment = $this->attempt(null);
         $payment->first_submitted_at = null;
@@ -443,9 +448,25 @@ final class YooKassaSyncTest extends TestCase
         $items = $cart->items()->pluck('quantity', 'id')->all();
 
         $arguments = ['payment' => $payment->id, '--close-unsubmitted' => true];
+        if ($source === 'operator') {
+            $this->artisan('payments:reconcile', $arguments)->expectsOutput('closed_unsubmitted')->assertSuccessful();
+        } else {
+            $this->artisan('payments:sync')->assertSuccessful();
+            self::assertSame(PaymentStatus::PENDING, $payment->refresh()->status);
+            $this->travel(YooKassaPaymentSync::SEARCH_WINDOW_MINUTES)->minutes();
+            if ($source === 'previously_stopped') {
+                YooKassaPaymentSync::pause($payment->id, 'missing_first_submitted_at');
+            }
+            $this->artisan('payments:sync')->assertSuccessful();
+        }
+
+        $closedAt = $payment->refresh()->sync_stopped_at;
+        $this->travel(1)->minute();
+        $this->artisan('payments:sync')->assertSuccessful();
         $this->artisan('payments:reconcile', $arguments)->expectsOutput('closed_unsubmitted')->assertSuccessful();
-        $this->artisan('payments:reconcile', $arguments)->expectsOutput('closed_unsubmitted')->assertSuccessful();
+        $this->reconcile($payment, 'closed_unsubmitted');
         self::assertSame('local_unsubmitted', $payment->refresh()->absence_confirmation);
+        self::assertEquals($closedAt, $payment->sync_stopped_at);
         self::assertSame(PaymentStatus::CANCELED, $payment->status);
         self::assertSame(OrderStatus::CANCELLED, $payment->order->status);
         self::assertNull($cart->refresh()->checkout_order_id);
@@ -453,6 +474,16 @@ final class YooKassaSyncTest extends TestCase
 
         app(OnlinePaymentService::class)->submit($payment);
         Http::assertNothingSent();
+
+        Http::fake([self::LIST_URL . '/provider-1' => Http::response($this->snapshot($payment, 'succeeded'))]);
+        $this->postJson('/api/webhooks/yookassa', [
+            'type' => 'notification', 'event' => 'payment.succeeded', 'object' => ['id' => 'provider-1'],
+        ])->assertOk();
+        self::assertSame(PaymentStatus::CANCELED, $payment->refresh()->status);
+        self::assertNull($payment->provider_payment_id);
+        self::assertNull($payment->order->paid_at);
+        self::assertNull($cart->refresh()->checkout_order_id);
+        Http::assertSentCount(1);
     }
 
     public function test_expired_lease_and_missing_timestamp_do_not_prove_absence_of_submission(): void
@@ -468,6 +499,9 @@ final class YooKassaSyncTest extends TestCase
         $this->artisan('payments:reconcile', $arguments)->expectsOutput('manual_review_required: submission_unverified')->assertFailed();
         $payment->submission_locked_until = null;
         $payment->submission_started = null;
+        $payment->save();
+        $this->artisan('payments:reconcile', $arguments)->expectsOutput('manual_review_required: submission_unverified')->assertFailed();
+        $payment->submission_started = true;
         $payment->save();
         $this->artisan('payments:reconcile', $arguments)->expectsOutput('manual_review_required: submission_unverified')->assertFailed();
         self::assertSame(PaymentStatus::PENDING, $payment->refresh()->status);

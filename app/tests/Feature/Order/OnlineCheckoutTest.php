@@ -17,7 +17,6 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
 
@@ -451,7 +450,7 @@ final class OnlineCheckoutTest extends TestCase
         Http::assertSentCount(1);
     }
 
-    public function test_demo_checkout_is_scoped_to_the_configured_origin_and_buyer_and_preserves_replays(): void
+    public function test_demo_checkout_accepts_registered_buyers_on_the_configured_origin_and_preserves_replays(): void
     {
         $this->app->instance('env', 'production');
         config(['app.debug' => false, 'app.url' => 'https://pizza.example', 'yookassa.mode' => 'disabled']);
@@ -459,7 +458,7 @@ final class OnlineCheckoutTest extends TestCase
         $manualId = $this->checkout(['payment_method' => 'manual'])->assertCreated()->json('data.id');
         $this->fillCart();
 
-        config(['yookassa.mode' => 'test', 'yookassa.demo_test_user_ids' => (string) $this->buyer->id]);
+        config(['yookassa.mode' => 'test']);
         $this->checkout(['payment_method' => 'online'])->assertConflict();
         $this->checkoutKey = (string) Str::uuid();
         $this->checkout(['payment_method' => 'online'])->assertServiceUnavailable();
@@ -469,15 +468,12 @@ final class OnlineCheckoutTest extends TestCase
         config(['app.url' => 'https://pizza.example']);
 
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertJsonPath('online_payment_available', true)->assertJsonPath('manual_checkout_available', false);
+            ->assertJsonPath('online_payment_available', true)->assertJsonPath('manual_checkout_available', true);
         $onlineKey = $this->checkoutKey;
         $this->checkoutKey = $manualKey;
         $this->checkout(['payment_method' => 'manual'])->assertOk()
             ->assertJsonPath('data.id', $manualId)->assertJsonMissingPath('payment');
         $this->checkoutKey = $onlineKey;
-        $this->checkout(['payment_method' => 'manual'])->assertServiceUnavailable();
-        $this->postJson('/api/orders', self::ADDRESS + ['payment_method' => 'manual'])
-            ->assertUnprocessable()->assertJsonValidationErrors('checkout_key');
         $this->postJson('/api/orders', self::ADDRESS + ['payment_method' => 'online'])
             ->assertUnprocessable()->assertJsonValidationErrors('checkout_key');
 
@@ -488,18 +484,21 @@ final class OnlineCheckoutTest extends TestCase
         $paymentId = $checkout->json('payment.id');
         $resume = $checkout->json('payment.resume_url');
         $retry = $resume . '/retry';
+        $this->checkout(['payment_method' => 'online'])->assertOk()->assertJsonPath('data.id', $orderId)
+            ->assertJsonPath('payment.id', $paymentId)->assertJsonPath('payment.confirmation_url', self::CONFIRMATION_URL);
+        $this->assertDatabaseCount('orders', 2);
+        $this->assertDatabaseCount('payments', 1);
         $this->getJson('/api/orders')->assertJsonFragment(['id' => $orderId, 'test_order' => true]);
 
         $this->asApiUser(User::factory()->create());
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertJsonPath('online_payment_available', false)->assertJsonPath('manual_checkout_available', true);
-        $this->checkout(['payment_method' => 'online'])->assertServiceUnavailable();
+            ->assertJsonPath('online_payment_available', true)->assertJsonPath('manual_checkout_available', true);
         $this->getJson('/api/orders/' . $orderId)->assertNotFound();
         $this->postJson($resume)->assertNotFound();
         $this->postJson($retry)->assertNotFound();
 
         $this->asApiUser($this->buyer);
-        config(['yookassa.demo_test_user_ids' => '']);
+        config(['yookassa.mode' => 'disabled', 'yookassa.demo_test_checkout' => false]);
         $this->postJson($resume)->assertServiceUnavailable();
         $this->postJson($retry)->assertServiceUnavailable();
         $this->checkout(['payment_method' => 'online'])->assertOk()->assertJsonPath('data.id', $orderId)
@@ -515,26 +514,25 @@ final class OnlineCheckoutTest extends TestCase
         $this->app->instance('env', 'production');
         config([
             'app.debug' => false, 'app.url' => 'https://pizza.example',
-            'yookassa.demo_test_checkout' => true, 'yookassa.demo_test_user_ids' => (string) User::factory()->create()->id,
+            'yookassa.demo_test_checkout' => true,
         ]);
 
         $this->getJson('/api/orders/checkout-options')->assertOk()
-            ->assertJsonPath('online_payment_available', false)->assertJsonPath('manual_checkout_available', true);
-        $this->checkout(['payment_method' => 'online'])->assertServiceUnavailable();
-        $this->postJson('/api/orders', self::ADDRESS)->assertCreated()->assertJsonPath('data.payment_method', 'manual')
+            ->assertJsonPath('online_payment_available', true)->assertJsonPath('manual_checkout_available', true);
+        $this->postJson('/api/orders', self::ADDRESS + ['payment_method' => 'manual'])
+            ->assertCreated()->assertJsonPath('data.payment_method', 'manual')
             ->assertJsonPath('data.test_order', false)->assertJsonMissingPath('payment');
         $this->assertDatabaseCount('payments', 0);
+        $this->assertDatabaseCount('cart_items', 0);
         Http::assertNothingSent();
     }
 
-    #[TestWith([false])]
-    #[TestWith([true])]
-    public function test_invalid_demo_origin_preserves_manual_checkout_without_sending_a_payment(bool $listed): void
+    public function test_invalid_demo_origin_preserves_manual_checkout_without_sending_a_payment(): void
     {
         $this->app->instance('env', 'production');
         config([
             'app.debug' => false, 'app.url' => 'https://other.example',
-            'yookassa.demo_test_checkout' => true, 'yookassa.demo_test_user_ids' => $listed ? (string) $this->buyer->id : '',
+            'yookassa.demo_test_checkout' => true,
         ]);
 
         $this->getJson('/api/orders/checkout-options')->assertOk()

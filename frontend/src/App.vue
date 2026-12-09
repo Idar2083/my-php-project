@@ -39,6 +39,9 @@ const completedOrder = ref(null)
 const checkoutAttempt = ref(null)
 const onlineAvailable = ref(false)
 const manualAvailable = ref(false)
+const paymentMethod = ref('')
+const paymentMethodAvailable = computed(() => paymentMethod.value === 'manual' ? manualAvailable.value :
+  paymentMethod.value === 'online' && onlineAvailable.value)
 const pickupAddress = ref(null)
 const paymentOrderId = ref(null)
 const initialPayment = ref(null)
@@ -248,7 +251,8 @@ async function startCheckout() {
     if (!user.value) return
     pickupAddress.value = options?.pickup_address ?? null
     onlineAvailable.value = options?.online_payment_available === true
-    manualAvailable.value = options?.manual_checkout_available === true && !onlineAvailable.value
+    manualAvailable.value = options?.manual_checkout_available === true
+    if (!uncertain.value) paymentMethod.value = manualAvailable.value ? 'manual' : onlineAvailable.value ? 'online' : ''
     view.value = 'checkout'
   } finally { busy.value = false }
 }
@@ -322,6 +326,7 @@ function restoreOrderReview(id) {
       if (saved?.key && ['online', 'manual'].includes(saved.body?.payment_method)) {
         checkoutAttempt.value = saved
         uncertain.value = true
+        paymentMethod.value = saved.body.payment_method
         address.value = { ...saved.body }
         delete address.value.payment_method
       }
@@ -371,7 +376,7 @@ function openCheckoutRecovery() {
 
 async function submitOrder(replay = false) {
   if (locked.value || !user.value || (replay ? !checkoutAttempt.value : uncertain.value ||
-    (!onlineAvailable.value && !manualAvailable.value) || server.loading.value || !serverItems.value?.length)) return
+    !paymentMethodAvailable.value || server.loading.value || !serverItems.value?.length)) return
   const revision = sessionRevision
   submitting.value = true
   error.value = null
@@ -395,7 +400,7 @@ async function submitOrder(replay = false) {
         key: crypto.randomUUID(), cart: before,
         body: {
           ...(address.value.delivery_method === 'pickup' ? { delivery_method: 'pickup' } : address.value),
-          payment_method: onlineAvailable.value ? 'online' : 'manual',
+          payment_method: paymentMethod.value,
         },
       }
       try { sessionStorage.setItem(`pizza.checkout.${user.value.id}`, JSON.stringify(draft)) }
@@ -431,7 +436,7 @@ async function submitOrder(replay = false) {
       clearCheckout()
     }
     error.value = uncertain.value && failure.status !== 409
-      ? new Error(failure.status === 503
+      ? new Error(failure.status === 503 && checkoutAttempt.value?.body.payment_method === 'online'
         ? 'Онлайн-оплата временно недоступна. Повторите ту же отправку позже или проверьте историю заказов.'
         : 'Не удалось подтвердить, создан ли заказ. Повторите ту же отправку или проверьте историю заказов.')
       : failure
@@ -524,9 +529,10 @@ async function logout() {
           </aside>
         </div>
       </section>
-      <CheckoutView v-else-if="view === 'checkout' && user" v-model="address" :items="serverItems"
+      <CheckoutView v-else-if="view === 'checkout' && user" v-model="address" v-model:payment-method="paymentMethod" :items="serverItems"
         :busy="submitting" :error="error || server.error.value" :uncertain="uncertain" :can-replay="!!checkoutAttempt"
-        :manual-available="manualAvailable" :online-available="onlineAvailable" :pickup-address="pickupAddress" :customer="user" @submit="submitOrder()" @replay="submitOrder(true)"
+        :manual-available="manualAvailable" :online-available="onlineAvailable" :payment-method-available="paymentMethodAvailable"
+        :pickup-address="pickupAddress" :customer="user" @submit="submitOrder()" @replay="submitOrder(true)"
         @verify="verifyOrderState" @history="navigate('orders')" @cart="navigate('cart')" />
       <PaymentOrderView v-else-if="view === 'payment' && user" :key="paymentOrderId" :order-id="paymentOrderId"
         :initial-order="completedOrder" :initial-payment="initialPayment" @orders="navigate('orders')" @catalog="navigate('catalog')" />

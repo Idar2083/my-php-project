@@ -94,14 +94,11 @@ class OrderController extends Controller
         return $resource;
     }
 
-    public function checkoutOptions(Request $request): JsonResponse
+    public function checkoutOptions(): JsonResponse
     {
-        /** @var User $user */
-        $user = $request->user();
-
         return response()->json([
-            'manual_checkout_available' => TestPaymentEnvironment::allowsManualCheckoutFor($user->id),
-            'online_payment_available' => $this->onlinePayments->isAvailable($user),
+            'manual_checkout_available' => TestPaymentEnvironment::allowsManualCheckout(),
+            'online_payment_available' => $this->onlinePayments->isAvailable(),
             'pickup_address' => config('orders.pickup_address'),
         ]);
     }

@@ -25,21 +25,9 @@ final class TestPaymentEnvironment
             && $appUrl === rtrim((string) config('yookassa.public_base_url'), '/');
     }
 
-    public static function allowsSubmissionFor(int $userId): bool
+    public static function allowsManualCheckout(): bool
     {
-        if (self::usesDemoCheckout()) {
-            $ids = array_map(trim(...), explode(',', (string) config('yookassa.demo_test_user_ids')));
-
-            return in_array((string) $userId, $ids, true);
-        }
-
-        return self::allowsIsolatedTestPayments();
-    }
-
-    public static function allowsManualCheckoutFor(int $userId): bool
-    {
-        return config('yookassa.mode') === 'disabled'
-            || (self::demoCheckoutRequested() && !self::allowsSubmissionFor($userId));
+        return config('yookassa.mode') === 'disabled' || self::demoCheckoutRequested();
     }
 
     public static function allowsReconciliation(): bool
