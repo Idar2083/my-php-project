@@ -86,10 +86,12 @@ final class ApiSecurityTest extends TestCase
     public function test_product_weight_limits_match_postgres(): void
     {
         $this->actingAs(User::factory()->admin()->create(), 'api');
-        foreach ([-1, 0, 0.000_1, 100, '1e40', 'invalid', null] as $weight) {
+        foreach ([-1, 0, 0.000_1, 100, '1e40', 'invalid'] as $weight) {
             $this->postJson('/api/products', ['name' => 'Pizza', 'price' => 10, 'category' => 'pizza', 'weight' => $weight])
                 ->assertUnprocessable()->assertJsonValidationErrors('weight');
         }
+        $this->postJson('/api/products', ['name' => 'Pizza', 'price' => 10, 'category' => 'pizza', 'weight' => null])
+            ->assertUnprocessable()->assertJsonValidationErrors('weight_g');
         foreach (['0.001', '99.999'] as $weight) {
             $this->postJson('/api/products', ['name' => 'Pizza', 'price' => 10, 'category' => 'pizza', 'weight' => $weight])
                 ->assertCreated()->assertJsonPath('data.weight', $weight);
@@ -111,6 +113,30 @@ final class ApiSecurityTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors('product_id');
         $this->postJson('/api/orders', ['delivery_method' => 'teleport'])
             ->assertUnprocessable()->assertJsonValidationErrors('delivery_method');
+    }
+
+    public function test_all_numeric_routes_reject_zero_non_decimal_and_overflow_before_binding(): void
+    {
+        $this->actingAs(User::factory()->admin()->create(), 'api');
+        foreach (app('router')->getRoutes() as $route) {
+            if (!str_starts_with($route->uri(), 'api/')) {
+                continue;
+            }
+            $values = array_fill_keys($route->parameterNames(), '1');
+            foreach ($route->parameterNames() as $name) {
+                if ($name === 'version') {
+                    continue;
+                }
+                self::assertSame(\App\Http\Middleware\ValidateRouteIdentifiers::POSITIVE_ID, $route->wheres[$name] ?? null, $route->uri());
+                foreach (['0', '1.5', PHP_INT_MAX . '0'] as $invalid) {
+                    $uri = $route->uri();
+                    foreach ([$name => $invalid, 'version' => '1234567890abcdef'] + $values as $key => $value) {
+                        $uri = str_replace('{' . $key . '}', $value, $uri);
+                    }
+                    $this->json($route->methods()[0], '/' . $uri)->assertNotFound();
+                }
+            }
+        }
     }
 
     public function test_legacy_report_errors_are_never_exposed(): void

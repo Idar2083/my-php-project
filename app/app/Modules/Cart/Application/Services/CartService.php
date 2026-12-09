@@ -66,18 +66,15 @@ class CartService
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            $product = Product::query()->findOrFail($item->product_id);
+            if ($quantity > $item->quantity) {
+                $product = Product::query()->sharedLock()->findOrFail($item->product_id);
+                $this->validateItemChange($cart, $product, $quantity, $item->id);
+            }
 
-            $this->validateCategoryLimit(
-                $cart,
-                $product,
-                $quantity,
-                $item->id,
-            );
-
-            $item->update([
-                'quantity' => $quantity,
-            ]);
+            $item->update(['quantity' => $quantity]);
+            if ($item->wasChanged('quantity')) {
+                $cart->markCheckoutModified();
+            }
 
             return $cart->load('items.product');
         }, self::TRANSACTION_ATTEMPTS);
@@ -98,6 +95,7 @@ class CartService
                 ->firstOrFail();
 
             $item->delete();
+            $cart->markCheckoutModified();
 
             return $cart->load('items.product');
         }, self::TRANSACTION_ATTEMPTS);
@@ -114,9 +112,52 @@ class CartService
             CartItem::query()
                 ->where('cart_id', $cart->id)
                 ->delete();
+            $cart->markCheckoutModified();
 
             return $cart->load('items.product');
         }, self::TRANSACTION_ATTEMPTS);
+    }
+
+    /** @param iterable<CartItem> $items */
+    public static function validateQuantities(iterable $items, bool $checkout = false): void
+    {
+        $counts = [];
+        $total = 0;
+        $field = $checkout ? 'cart' : 'quantity';
+
+        foreach ($items as $item) {
+            $product = $item->product;
+            if (!$product instanceof Product) {
+                throw ValidationException::withMessages([$field => [__('api.order.checkout_cart_changed')]]);
+            }
+
+            $category = ProductCategory::fromLabel($product->category);
+            if (!$category instanceof ProductCategory) {
+                throw ValidationException::withMessages([
+                    $checkout ? 'cart' : 'product_id' => [__('api.cart.unsupported_category')],
+                ]);
+            }
+
+            $total += $item->quantity;
+            $counts[$category->value] = ($counts[$category->value] ?? 0) + $item->quantity;
+        }
+
+        if ($total > Cart::MAX_ITEMS) {
+            throw ValidationException::withMessages([
+                $field => [__($checkout ? 'api.order.max_items' : 'api.cart.max_total_items', ['max' => Cart::MAX_ITEMS])],
+            ]);
+        }
+
+        foreach ([ProductCategory::PIZZA->value => Cart::MAX_PIZZAS, ProductCategory::DRINK->value => Cart::MAX_DRINKS] as $category => $limit) {
+            if (($counts[$category] ?? 0) > $limit) {
+                throw ValidationException::withMessages([
+                    $field => [__('api.cart.max_items', [
+                        'category' => __('api.categories.' . $category),
+                        'limit' => $limit,
+                    ])],
+                ]);
+            }
+        }
     }
 
     private function saveItem(Cart $cart, int $productId, int $quantity, bool $additive): void
@@ -134,7 +175,7 @@ class CartService
         // Import is a minimum target so a retry after a lost response does not add twice.
         $newQuantity = $additive ? $currentQuantity + $quantity : max($currentQuantity, $quantity);
 
-        $this->validateCategoryLimit(
+        $this->validateItemChange(
             $cart,
             $product,
             $newQuantity,
@@ -147,10 +188,10 @@ class CartService
                 'product_id' => $product->id,
                 'quantity' => $newQuantity,
             ]);
-        } else {
-            $item->update([
-                'quantity' => $newQuantity,
-            ]);
+            $cart->markCheckoutModified();
+        } elseif ($currentQuantity !== $newQuantity) {
+            $item->update(['quantity' => $newQuantity]);
+            $cart->markCheckoutModified();
         }
     }
 
@@ -181,47 +222,14 @@ class CartService
         return $cart;
     }
 
-    private function validateCategoryLimit(
-        Cart $cart,
-        Product $product,
-        int $newQuantity,
-        ?int $excludedItemId = null,
-    ): void {
-        $category = ProductCategory::fromLabel($product->category);
-        $query = CartItem::query()
-            ->where('cart_id', $cart->id)
-            ->whereHas('product', static function ($query) use ($category): void {
-                $query->whereRaw('LOWER(TRIM(category)) = ?', [$category?->value]);
-            });
+    private function validateItemChange(Cart $cart, Product $product, int $quantity, ?int $excludedId = null): void
+    {
+        $items = $cart->items()
+            ->when($excludedId !== null, static fn ($query) => $query->whereKeyNot($excludedId))
+            ->with('product')
+            ->get();
+        $items->push((new CartItem(['quantity' => $quantity]))->setRelation('product', $product));
 
-        if ($excludedItemId !== null) {
-            $query->where('id', '!=', $excludedItemId);
-        }
-
-        $currentQuantity = (int) $query->sum('quantity');
-        $totalQuantity = $currentQuantity + $newQuantity;
-
-        $limit = match ($category) {
-            ProductCategory::PIZZA => Cart::MAX_PIZZAS,
-            ProductCategory::DRINK => Cart::MAX_DRINKS,
-            default => throw ValidationException::withMessages([
-                'product_id' => [
-                    __('api.cart.unsupported_category'),
-                ],
-            ]),
-        };
-
-        if ($totalQuantity > $limit) {
-            throw ValidationException::withMessages([
-                'quantity' => [
-                    __('api.cart.max_items', [
-                        'category' => __(
-                            'api.categories.' . $product->category,
-                        ),
-                        'limit' => $limit,
-                    ]),
-                ],
-            ]);
-        }
+        self::validateQuantities($items);
     }
 }

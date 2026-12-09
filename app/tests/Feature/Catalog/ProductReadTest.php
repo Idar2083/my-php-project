@@ -35,6 +35,9 @@ final class ProductReadTest extends TestCase
                         'description',
                         'price',
                         'weight',
+                        'weight_g',
+                        'volume_ml',
+                        'image_url',
                     ],
                 ],
             ]);

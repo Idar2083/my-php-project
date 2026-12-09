@@ -5,24 +5,27 @@ declare(strict_types=1);
 namespace App\Modules\Order\Application\Services;
 
 use App\Modules\Auth\Domain\Models\User;
+use App\Modules\Cart\Application\Services\CartService;
 use App\Modules\Cart\Domain\Models\Cart;
+use App\Modules\Cart\Domain\Models\CartItem;
 use App\Modules\Order\Domain\Enums\OrderStatus;
+use App\Modules\Order\Domain\Enums\PaymentStatus;
 use App\Modules\Order\Domain\Models\DTO\AddressDto;
 use App\Modules\Order\Domain\Models\Order;
 use App\Modules\Order\Domain\Models\OrderItem;
+use App\Modules\Order\Domain\TestPaymentEnvironment;
 use App\Shared\Application\Exceptions\TranslatableException;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class OrderService
 {
-    private const int MAX_ORDER_ITEMS = 30;
-
-    public function create(User $user, AddressDto $address): Order
+    public function create(User $user, AddressDto $address, ?string $expectedCart = null, bool $holdCart = false): Order
     {
-        return DB::transaction(function () use ($user, $address): Order {
+        return DB::transaction(function () use ($user, $address, $expectedCart, $holdCart): Order {
             $cart = Cart::query()
                 ->where('user_id', $user->id)
                 ->lockForUpdate()
@@ -36,16 +39,21 @@ class OrderService
                 ]);
             }
 
-            $totalItems = (int) $cart->items->sum('quantity');
+            if ($cart->checkout_order_id !== null) {
+                throw ValidationException::withMessages(['cart' => [__('api.order.checkout_cart_reserved')]]);
+            }
 
-            if ($totalItems > self::MAX_ORDER_ITEMS) {
-                throw ValidationException::withMessages([
-                    'cart' => [
-                        __('api.order.max_items', [
-                            'max' => self::MAX_ORDER_ITEMS,
-                        ]),
-                    ],
-                ]);
+            $cart->items->load(['product' => static fn ($query) => $query->sharedLock()]);
+            CartService::validateQuantities($cart->items, checkout: true);
+
+            if ($expectedCart !== null) {
+                $signature = $cart->items->sortBy('id')->values()->map(static fn (CartItem $item): array => [
+                    $item->id, $item->quantity, (int) round((float) $item->product->price * 100),
+                ])->toJson();
+
+                if ($signature !== $expectedCart) {
+                    throw ValidationException::withMessages(['cart' => [__('api.order.checkout_cart_changed')]]);
+                }
             }
 
             $totalPrice = 0.0;
@@ -82,7 +90,12 @@ class OrderService
                 ]);
             }
 
-            $cart->items()->delete();
+            if ($holdCart) {
+                $cart->checkout_order_id = $order->id;
+                $cart->save();
+            } else {
+                $cart->items()->delete();
+            }
 
             return $order->load('items.product');
         });
@@ -93,11 +106,14 @@ class OrderService
      */
     public function getOrders(User $user, ?int $page = null): Collection|LengthAwarePaginator
     {
-        $query = Order::query()
-            ->where('user_id', $user->id)
+        $query = Order::query()->where('user_id', $user->id)
             ->with('items.product')
             ->latest()
             ->orderByDesc('id');
+
+        if (!TestPaymentEnvironment::allowsReconciliation()) {
+            $query->where('test_order', false);
+        }
 
         // Explicit pagination is opt-in; preserve the legacy unpaginated response.
         return $page === null ? $query->get() : $query->paginate(perPage: 30, page: $page);
@@ -116,13 +132,13 @@ class OrderService
      */
     public function getAdminOrders(int $page): LengthAwarePaginator
     {
-        return Order::query()->with(['user:id,name,email', 'items.product'])
+        return $this->storefrontOrders($this->adminOrderQuery())
             ->orderByDesc('id')->paginate(perPage: 30, page: $page);
     }
 
     public function getAdminOrder(int $orderId): Order
     {
-        return Order::query()->with(['user:id,name,email', 'items.product'])->findOrFail($orderId);
+        return $this->adminOrderQuery()->findOrFail($orderId);
     }
 
     public function updateStatus(
@@ -147,6 +163,10 @@ class OrderService
                 );
             }
 
+            if (!$order->paymentAllowsStatusChange($status)) {
+                throw new TranslatableException('api.order.payment_controls_status');
+            }
+
             $order->status = $status;
 
             if (
@@ -160,5 +180,27 @@ class OrderService
 
             return $order->refresh()->load('items.product');
         });
+    }
+
+    /**
+     * @param Builder<Order> $query
+     * @return Builder<Order>
+     */
+    private function storefrontOrders(Builder $query): Builder
+    {
+        return TestPaymentEnvironment::allowsIsolatedTestPayments() ? $query : $query->where('test_order', false);
+    }
+
+    /**
+     * @return Builder<Order>
+     */
+    private function adminOrderQuery(): Builder
+    {
+        return Order::query()
+            ->with(['user:id,name,email', 'items.product'])
+            ->withExists([
+                'payments',
+                'payments as pending_payment_exists' => static fn (Builder $query) => $query->where('status', PaymentStatus::PENDING),
+            ]);
     }
 }

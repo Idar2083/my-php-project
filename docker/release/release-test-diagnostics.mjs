@@ -3,7 +3,7 @@
 const operations = new Set(['prepareBackup', 'backupRelease', 'bootstrapRelease', 'continueRelease', 'recoverRelease', 'restoreRelease'])
 const codes = new Set(['INVALID_BACKUP', 'INSUFFICIENT_BACKUP_SPACE', 'BACKUP_ROOT_MUST_BE_PRIVATE',
   'QUIESCE_PLAN_CHANGED', 'WRITERS_CHANGED', 'WRITER_STATE_CHANGED', 'RELEASE_SERVICE_UNHEALTHY',
-  'RELEASE_HEALTH_TIMEOUT', 'RELEASE_CONFIG_CHANGED', 'ENOSPC', 'EACCES', 'ENOENT', 'EMFILE', 'ENFILE'])
+  'RELEASE_HEALTH_TIMEOUT', 'RELEASE_CONFIG_CHANGED', 'SCHEDULER_REPAIR_NOT_APPLICABLE', 'ENOSPC', 'EACCES', 'ENOENT', 'EMFILE', 'ENFILE'])
 
 export function fixtureFailure(error, operation) {
   const code = codes.has(error?.message) ? error.message : codes.has(error?.code) ? error.code : 'UNCLASSIFIED'

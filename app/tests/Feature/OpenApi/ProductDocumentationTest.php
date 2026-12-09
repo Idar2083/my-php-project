@@ -8,24 +8,27 @@ use App\Modules\Catalog\Domain\Models\Product;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use OpenApi\Generator;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 final class ProductDocumentationTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_empty_catalog_example_matches_real_response(): void
+    #[DataProvider('requestOrigins')]
+    public function test_empty_catalog_example_matches_real_response(string $origin): void
     {
         $document = $this->document();
         $examples = $document['paths']['/api/products']['get']['responses']['200']['content']['application/json']['examples'];
 
         $this->assertSame(
             $examples['emptyCatalog']['value'],
-            $this->normalizeUrls($this->getJson('/api/products')->assertOk()->json()),
+            $this->catalogPageWithRelativePaginationUrls($origin),
         );
     }
 
-    public function test_single_product_example_matches_real_response(): void
+    #[DataProvider('requestOrigins')]
+    public function test_single_product_example_matches_real_response(string $origin): void
     {
         $document = $this->document();
         $examples = $document['paths']['/api/products']['get']['responses']['200']['content']['application/json']['examples'];
@@ -35,8 +38,14 @@ final class ProductDocumentationTest extends TestCase
 
         $this->assertEquals(
             $expected,
-            $this->normalizeUrls($this->getJson('/api/products')->assertOk()->json()),
+            $this->catalogPageWithRelativePaginationUrls($origin),
         );
+    }
+
+    public static function requestOrigins(): iterable
+    {
+        yield 'HTTP' => ['http://pizza.example.test'];
+        yield 'HTTPS with explicit port' => ['https://pizza.example.test:8443'];
     }
 
     public function test_pagination_and_nullable_fields_match_documented_contract(): void
@@ -69,6 +78,9 @@ final class ProductDocumentationTest extends TestCase
         $schemas = $document['components']['schemas'];
         $this->assertTrue($schemas['Product']['properties']['description']['nullable']);
         $this->assertSame('string', $schemas['Product']['properties']['weight']['type']);
+        $this->assertTrue($schemas['Product']['properties']['weight']['nullable']);
+        $this->assertSame('integer', $schemas['Product']['properties']['volume_ml']['type']);
+        $this->assertSame('string', $schemas['Product']['properties']['image_url']['type']);
         $this->assertSame('number', $schemas['Product']['properties']['price']['type']);
         $this->assertNotContains('page', $schemas['ProductPaginationLink']['required']);
     }
@@ -97,9 +109,10 @@ final class ProductDocumentationTest extends TestCase
             $this->assertArrayHasKey($name, $document['components']['schemas']);
         }
         $this->assertSame([], $operation['security']);
-        $this->assertSame(['200'], array_map('strval', array_keys($operation['responses'])));
+        $this->assertSame(['200', '422'], array_map('strval', array_keys($operation['responses'])));
         $this->assertSame(['page'], array_column($operation['parameters'], 'name'));
-        $this->assertArrayNotHasKey('minimum', $operation['parameters'][0]['schema']);
+        $this->assertSame(1, $operation['parameters'][0]['schema']['minimum']);
+        $this->assertArrayHasKey('503', $document['paths']['/api/products/{product}/image/{version}']['get']['responses']);
 
         $walk = function (array $node) use (&$walk, $document): void {
             foreach ($node as $key => $value) {
@@ -138,20 +151,26 @@ final class ProductDocumentationTest extends TestCase
         return json_decode($document->toJson(), true, flags: JSON_THROW_ON_ERROR);
     }
 
-    /**
-     * Remove only the dynamic request origin from pagination URLs.
-     *
-     * @param array<string, mixed> $response
-     * @return array<string, mixed>
-     */
-    private function normalizeUrls(array $response): array
+    /** @return array<string, mixed> */
+    private function catalogPageWithRelativePaginationUrls(string $origin): array
     {
-        array_walk_recursive($response, static function (&$value): void {
-            if (is_string($value) && str_starts_with($value, 'http://localhost/')) {
-                $value = substr($value, strlen('http://localhost'));
+        $page = $this->getJson($origin . '/api/products')->assertOk()->json();
+        $relativeUrl = static function (?string $url) use ($origin): ?string {
+            if ($url === null) {
+                return null;
             }
-        });
 
-        return $response;
+            self::assertStringStartsWith($origin . '/', $url);
+
+            return substr($url, strlen($origin));
+        };
+
+        $page['links'] = array_map($relativeUrl, $page['links']);
+        $page['meta']['path'] = $relativeUrl($page['meta']['path']);
+        foreach ($page['meta']['links'] as $index => $link) {
+            $page['meta']['links'][$index]['url'] = $relativeUrl($link['url']);
+        }
+
+        return $page;
     }
 }

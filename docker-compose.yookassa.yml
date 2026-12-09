@@ -1,0 +1,77 @@
+name: pizza-yookassa-acceptance
+
+x-application: &application
+  build:
+    context: .
+    dockerfile: docker/php/Dockerfile
+    target: prod
+  environment:
+    APP_ENV: local
+    APP_DEBUG: "false"
+    APP_KEY: ${STAND_APP_KEY:?}
+    APP_URL: https://${STAND_HOST:?}
+    JWT_SECRET: ${STAND_JWT_SECRET:?}
+    SESSION_SECURE_COOKIE: "true"
+    SANCTUM_STATEFUL_DOMAINS: ${STAND_HOST:?}
+    DB_CONNECTION: pgsql
+    DB_HOST: postgres
+    DB_DATABASE: pizza_yookassa
+    DB_USERNAME: checkout_app
+    DB_PASSWORD: ${STAND_DB_PASSWORD:?}
+    CACHE_STORE: database
+    SESSION_DRIVER: database
+    QUEUE_CONNECTION: database
+    LOG_CHANNEL: stderr
+    MAIL_MAILER: array
+    YOOKASSA_MODE: test
+    YOOKASSA_ISOLATED_TEST_ENVIRONMENT: "true"
+    YOOKASSA_TEST_DATABASE_MARKER: ${STAND_DB_MARKER:?}
+    YOOKASSA_SHOP_ID: ${STAND_SHOP_ID:?}
+    YOOKASSA_SECRET_KEY: ${STAND_SHOP_KEY:?}
+    YOOKASSA_PUBLIC_BASE_URL: https://${STAND_HOST:?}
+    YOOKASSA_RETURN_URL: https://${STAND_HOST:?}/
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: pizza_yookassa
+      POSTGRES_PASSWORD: ${STAND_DB_ADMIN_PASSWORD:?}
+      CHECKOUT_PASSWORD: ${STAND_DB_PASSWORD:?}
+      CHECKOUT_MARKER: ${STAND_DB_MARKER:?}
+    volumes:
+      - acceptance_db:/var/lib/postgresql/data
+      - ./docker/yookassa/init.sql:/docker-entrypoint-initdb.d/01-checkout.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "pizza_yookassa"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  php:
+    <<: *application
+
+  report-scheduler:
+    <<: *application
+    command: ["php", "/usr/local/bin/scheduler.php"]
+    restart: unless-stopped
+    stop_grace_period: 70s
+
+  nginx:
+    build:
+      context: ./frontend
+      target: prod
+    depends_on: [php]
+    environment:
+      STAND_TESTER_CIDR: ${STAND_TESTER_CIDR:?}
+      STAND_HOST: ${STAND_HOST:?}
+    ports: ["443:443"]
+    volumes:
+      - ./docker/yookassa/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ${STAND_TLS_DIR:?}:/etc/nginx/stand-tls:ro
+
+volumes:
+  acceptance_db:

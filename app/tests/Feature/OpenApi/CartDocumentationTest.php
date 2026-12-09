@@ -118,7 +118,7 @@ final class CartDocumentationTest extends TestCase
         return [
             'pizza limit' => ['pizza', 11, 'pizzaLimit'],
             'drink limit' => ['drink', 21, 'drinkLimit'],
-            'unsupported category' => ['dessert', 1, 'unsupportedCategory'],
+            'unsupported category' => ['other', 1, 'unsupportedCategory'],
         ];
     }
 
@@ -132,6 +132,20 @@ final class CartDocumentationTest extends TestCase
             ->assertOk()->assertJsonPath('data.items.0.quantity', 10);
         $this->postJson('/api/cart/items', ['product_id' => $lowercaseProduct->id, 'quantity' => 1])
             ->assertUnprocessable()->assertJsonValidationErrors('quantity');
+    }
+
+    public function test_total_cart_limit_error_matches_documented_example(): void
+    {
+        $this->authenticate();
+        $snack = Product::factory()->create(['category' => 'snack']);
+        $dessert = Product::factory()->create(['category' => 'dessert']);
+        $this->postJson('/api/cart/items', ['product_id' => $snack->id, 'quantity' => 20])->assertOk();
+        $this->postJson('/api/cart/items', ['product_id' => $dessert->id, 'quantity' => 10])->assertOk();
+
+        $document = $this->document();
+        $expected = $document['paths']['/api/cart/items']['post']['responses']['422']['content']['application/json']['examples']['cartLimit']['value'];
+        $this->postJson('/api/cart/items', ['product_id' => $snack->id, 'quantity' => 1])
+            ->assertUnprocessable()->assertExactJson($expected);
     }
 
     public function test_category_totals_are_shared_across_different_products(): void

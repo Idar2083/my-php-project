@@ -12,4 +12,6 @@ enum ProductCategory: string
     }
     case PIZZA = 'pizza';
     case DRINK = 'drink';
+    case SNACK = 'snack';
+    case DESSERT = 'dessert';
 }

@@ -140,7 +140,12 @@ final class BrowserSessionTest extends TestCase
 
         // Exercise the real CSRF middleware, which Laravel skips in the testing environment.
         $this->app->instance('env', 'local');
-        config(['session.driver' => 'database', 'session.secure' => true, 'session.domain' => null]);
+        config([
+            'sanctum.stateful' => ['localhost'],
+            'session.driver' => 'database',
+            'session.secure' => true,
+            'session.domain' => null,
+        ]);
         $this->withCredentials()->withHeaders(['X-Pizza-Client' => 'spa', 'Origin' => 'http://localhost']);
     }
 

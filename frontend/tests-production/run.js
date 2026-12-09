@@ -37,6 +37,7 @@ const values = {
   REDIS_PASSWORD: randomBytes(24).toString('hex'),
   RABBITMQ_USER: 'stage122_test', RABBITMQ_PASSWORD: randomBytes(24).toString('hex'),
   MINIO_ROOT_USER: 'stage122_test', MINIO_ROOT_PASSWORD: randomBytes(24).toString('hex'),
+  MINIO_APP_USER: 'stage122_app_test', MINIO_APP_PASSWORD: randomBytes(24).toString('hex'),
   MINIO_BUCKET: 'reports', PRODUCTS_CACHE_TTL: '3600',
 }
 const environment = { ...process.env, ...values }
@@ -50,7 +51,7 @@ const fixtures = {
 for (const [name, contents] of Object.entries(fixtures)) writeFileSync(join(directory, name), contents)
 const override = join(directory, 'override.yml')
 writeFileSync(override, `services:
-${['php', 'postgres', 'redis', 'rabbitmq', 'minio'].map(service => `  ${service}:
+${['php', 'postgres', 'redis', 'rabbitmq', 'minio', 'minio-init'].map(service => `  ${service}:
     labels:
       pizza.ci.production-check: ${project}
       pizza.ci.production-job: ${resourceOwner}`).join('\n')}
@@ -72,7 +73,7 @@ ${['pg_data_prod', 'rabbitmq_data_prod', 'minio_data_prod'].map(volume => `  ${v
 `)
 const composeArgs = [
   'compose', '--project-name', project,
-  '--env-file', join(root, '.env'), '--env-file', envFile,
+  '--env-file', envFile,
   '-f', join(root, 'docker-compose.yml'), '-f', join(root, 'docker-compose.prod.yml'), '-f', override,
 ]
 function run(command, args, { capture = false, env = environment, timeout = 1200000 } = {}) {
@@ -121,7 +122,7 @@ try {
       assert.equal(config.services[service].image, reference)
     }
   }
-  for (const key of ['APP_KEY', 'JWT_SECRET']) {
+  for (const key of ['APP_KEY', 'JWT_SECRET', 'MINIO_APP_USER', 'MINIO_APP_PASSWORD']) {
     const missing = spawnSync('docker', [...composeArgs, 'config', '--quiet'], {
       cwd: root, env: { ...environment, [key]: '' }, encoding: 'utf8', timeout: 30000,
     })
@@ -211,7 +212,7 @@ try {
   const runtimeLogs = `${phpLogs}\n${nginxLogs}`
   for (const secret of [
     values.APP_KEY, values.JWT_SECRET, values.DB_PASSWORD, values.REDIS_PASSWORD,
-    values.RABBITMQ_PASSWORD, values.MINIO_ROOT_PASSWORD, fixture.token,
+    values.RABBITMQ_PASSWORD, values.MINIO_ROOT_PASSWORD, values.MINIO_APP_PASSWORD, fixture.token,
   ]) {
     assert.ok(!runtimeLogs.includes(secret), 'Runtime logs contain a test secret')
   }

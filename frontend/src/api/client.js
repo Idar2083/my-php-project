@@ -25,13 +25,15 @@ export function createApi(onUnauthorized = () => {}, { browserSession = false } 
   const api = {
     reset() { token = null; generation++ },
     setToken(value) { token = value; generation++ },
-    async request(path, { method = 'GET', body, authenticated = true, importOwner } = {}) {
+    async request(path, { method = 'GET', body, authenticated = true, importOwner, checkoutKey, checkoutCart } = {}) {
       const session = generation
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 15000)
       const headers = { Accept: 'application/json', 'Accept-Language': 'ru' }
       if (browserSession) headers['X-Pizza-Client'] = 'spa'
       if (importOwner !== undefined) headers['X-Pizza-Import-Account'] = String(importOwner)
+      if (checkoutKey) headers['Idempotency-Key'] = checkoutKey
+      if (checkoutCart) headers['X-Pizza-Checkout-Cart'] = checkoutCart
       if (body !== undefined) headers['Content-Type'] = 'application/json'
       if (authenticated && token) headers.Authorization = `Bearer ${token}`
       try {
@@ -63,6 +65,9 @@ export function createApi(onUnauthorized = () => {}, { browserSession = false } 
             fields = Object.fromEntries(Object.entries(data?.errors || {}).slice(0, 30).map(([key, messages]) => [key, [messages].flat().filter(value => typeof value === 'string').slice(0, 4).map(value => value.slice(0, 300))]))
             errors = Object.values(fields).flat()
               .filter(value => typeof value === 'string').slice(0, 12).map(value => value.slice(0, 300))
+          } else if (response.status === 409 && checkoutKey) {
+            const data = await response.json().catch(() => null)
+            if (typeof data?.message === 'string') errors = [data.message.slice(0, 300)]
           }
           throw new ApiError(response.status, errors, fields)
         }

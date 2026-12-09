@@ -186,6 +186,38 @@ for (const mode of ['outbox-idle', 'scheduler-idle']) {
 test('outbox deadline handler returns 124 without publishing an unfinished event', { timeout: 12000 }, () => scenario('outbox', { timeout: true }))
 test('scheduler deadline kills and reaps the whole session as PID 1', { skip: !image, timeout: 12000 }, () => scenario('scheduler', { timeout: true }))
 test('scheduler child failure is a nonzero supervisor exit', { timeout: 12000 }, () => scenario('scheduler-failure', { failure: true }))
+for (const failWorker of [false, true]) {
+  test(`scheduler ${failWorker ? 'exits on worker failure' : 'shuts down its payment worker'}`, { timeout: 12000 }, async () => {
+    const directory = mkdtempSync(join(tmpdir(), resourcePrefix))
+    let instance, child, done
+    let stderr = ''
+    try {
+      instance = start(failWorker ? 'scheduler-payment-worker-failure' : 'scheduler-payment-worker', directory)
+      child = instance.child
+      child.stderr.on('data', data => { stderr += data })
+      done = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })))
+      if (!failWorker) {
+        const ready = Date.now() + 5000
+        while (!existsSync(join(directory, 'events')) || !readFileSync(join(directory, 'events'), 'utf8').includes('WORKER_READY')) {
+          assert.equal(child.exitCode, null, stderr)
+          assert.ok(Date.now() < ready, stderr || 'Payment worker did not start')
+          await delay(20)
+        }
+        instance.signal('SIGTERM')
+      }
+
+      assert.deepEqual(await done, { code: failWorker ? 1 : 0, signal: null }, stderr)
+      if (failWorker) assert.equal(stderr, 'Payment queue worker exited.\n')
+      else {
+        assert.match(readFileSync(join(directory, 'events'), 'utf8'), /WORKER_READY \d+\nWORKER_STOPPED\n/)
+        await instance.stopped()
+      }
+    } finally {
+      await cleanup(instance, child, done, directory)
+    }
+  })
+}
+
 test('one-shot outbox preserves the default batch size', { timeout: 12000 }, () => scenario('outbox-legacy', { legacy: true }))
 
 for (const mode of ['outbox', 'scheduler']) {

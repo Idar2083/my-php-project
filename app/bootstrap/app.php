@@ -22,6 +22,7 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withCommands([
         __DIR__ . '/../app/Modules/Auth/Infrastructure/Console',
+        __DIR__ . '/../app/Modules/Order/Infrastructure/Console',
         __DIR__ . '/../app/Modules/Report/Infrastructure/Messaging/Console',
         __DIR__ . '/../app/Shared/Infrastructure/Outbox/Console',
     ])

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
-import { createRuntime } from './create-runtime.mjs'
+import { createRuntime, ensureMinioAppCredentials } from './create-runtime.mjs'
 import { create } from './manifest.mjs'
 import { checkCompose, initialState } from './state.mjs'
 
@@ -44,8 +44,10 @@ test('private first-install runtime passes the actual release validator and bind
   assert.ok(env.DB_PASSWORD === model.services.postgres.environment.POSTGRES_PASSWORD)
   assert.equal(env.DB_DATABASE, model.services.postgres.environment.POSTGRES_DB)
   assert.equal(env.DB_USERNAME, model.services.postgres.environment.POSTGRES_USER)
-  assert.ok(env.AWS_ACCESS_KEY_ID === model.services.minio.environment.MINIO_ROOT_USER)
-  assert.ok(env.AWS_SECRET_ACCESS_KEY === model.services.minio.environment.MINIO_ROOT_PASSWORD)
+  assert.equal(env.AWS_ACCESS_KEY_ID, model.services['minio-init'].environment.MINIO_APP_USER)
+  assert.equal(env.AWS_SECRET_ACCESS_KEY, model.services['minio-init'].environment.MINIO_APP_PASSWORD)
+  assert.notEqual(env.AWS_ACCESS_KEY_ID, model.services.minio.environment.MINIO_ROOT_USER)
+  assert.notEqual(env.AWS_SECRET_ACCESS_KEY, model.services.minio.environment.MINIO_ROOT_PASSWORD)
   assert.equal(env.AWS_BUCKET, model.services['minio-init'].environment.MINIO_BUCKET)
   assert.ok(env.REDIS_PASSWORD === model.services.redis.environment.REDIS_PASSWORD)
   assert.ok(env.RABBITMQ_PASSWORD === model.services.rabbitmq.environment.RABBITMQ_DEFAULT_PASS)
@@ -57,6 +59,14 @@ test('private first-install runtime passes the actual release validator and bind
   assert.equal(createRuntime(directory, '9090'), false)
   assert.ok(fs.readFileSync(runtime, 'utf8') === contents)
   assert.ok(!fs.readdirSync(directory).some(name => name.startsWith('.runtime-')))
+}))
+
+test('legacy identity helper accepts the current first-install runtime identity unchanged', () => fixture(directory => {
+  assert.equal(createRuntime(directory), true)
+  const runtime = join(directory, 'runtime.env')
+  const original = fs.readFileSync(runtime, 'utf8')
+  assert.equal(ensureMinioAppCredentials(directory), false)
+  assert.equal(fs.readFileSync(runtime, 'utf8'), original)
 }))
 
 test('public HTTPS origin and explicit proxy reach PHP without changing the loopback listener', () => fixture(directory => {
@@ -130,4 +140,39 @@ test('CLI creates a private runtime without printing secrets and preserves it on
   assert.deepEqual(fs.readFileSync(runtime), before)
   assert.equal(fs.statSync(runtime).ino, stat.ino)
   assert.deepEqual(fs.readdirSync(directory), ['runtime.env'])
+}))
+
+test('legacy runtime receives one private random app identity without exposing or replacing existing values', () => fixture(directory => {
+  const runtime = join(directory, 'runtime.env')
+  const original = 'APP_URL=https://pizza.example.test\nMINIO_ROOT_USER=root-fixture\nMINIO_ROOT_PASSWORD=root-secret-fixture\n'
+  fs.writeFileSync(runtime, original, { mode: 0o600 })
+  assert.equal(ensureMinioAppCredentials(directory), true)
+  const result = fs.readFileSync(runtime, 'utf8')
+  const user = result.match(/^MINIO_APP_USER=(.+)$/m)?.[1]
+  const password = result.match(/^MINIO_APP_PASSWORD=(.+)$/m)?.[1]
+  assert.match(user, /^app[a-f0-9]{16}$/)
+  assert.match(password, /^[A-Za-z0-9_-]{43}$/)
+  assert.ok(result.startsWith(original))
+  assert.equal(fs.statSync(runtime).mode & 0o777, 0o600)
+  assert.equal(ensureMinioAppCredentials(directory), false)
+  const cli = spawnSync(process.execPath, [new URL('./create-runtime.mjs', import.meta.url).pathname,
+    'ensure-minio-app-credentials', directory], { encoding: 'utf8' })
+  assert.equal(cli.status, 0)
+  assert.equal(cli.stdout, 'Private MinIO application credentials already present.\n')
+  assert.ok(!cli.stdout.includes(password) && !cli.stderr.includes(password))
+  assert.deepEqual(fs.readdirSync(directory), ['runtime.env'])
+}))
+
+test('legacy runtime identity upgrade fails closed on partial or duplicate app credentials', () => fixture(directory => {
+  const runtime = join(directory, 'runtime.env')
+  for (const contents of [
+    'MINIO_APP_USER=app-fixture\n',
+    'MINIO_APP_USER=app-fixture\nMINIO_APP_USER=app-other\nMINIO_APP_PASSWORD=' + 'x'.repeat(43) + '\n',
+    'MINIO_APP_USER=app-fixture\nMINIO_APP_PASSWORD=short\n',
+  ]) {
+    fs.writeFileSync(runtime, contents, { mode: 0o600 })
+    assert.throws(() => ensureMinioAppCredentials(directory))
+    assert.equal(fs.readFileSync(runtime, 'utf8'), contents)
+    fs.unlinkSync(runtime)
+  }
 }))

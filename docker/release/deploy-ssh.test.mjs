@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import { join } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { create } from './manifest.mjs'
 import { buildBundle, bundleFiles, deployAllowed, hash, parseBundle, serverRoot, verifyPublication } from './deploy-bundle.mjs'
 import { deliver, diagnostic } from './deploy-ssh.mjs'
@@ -68,6 +68,28 @@ test('actual CI rules preserve branch/MR pipelines and deploy only protected ver
   assert.match(job, /- release-manifest/);assert.match(job, /- publish-production/)
   assert.match(yaml, /docker\/release\/deploy-ssh.test.mjs/)
 })
+test('RUNBOOK archive includes every installed deploy tool and resolves runtime imports', () => asyncFixture(async path => {
+  const runbook = fs.readFileSync(join(root, 'docker/release/RUNBOOK.md'), 'utf8')
+  const command = runbook.match(/^~~~sh\r?\n(tar -C docker\/release [\s\S]+?)\r?\n~~~$/m)?.[1]
+  assert.ok(command, 'The deploy-tools archive command is documented')
+  const archive = join(path, 'deploy-tools.tar')
+  const packed = spawnSync('sh', ['-ec', command.replaceAll('\r\n', '\n')], {
+    cwd: root, env: { PATH: process.env.PATH, DEPLOY_TOOLS_ARCHIVE: archive }, encoding: 'utf8',
+  })
+  assert.equal(packed.status, 0, packed.stderr)
+  const listing = spawnSync('tar', ['-tf', archive], { encoding: 'utf8' })
+  assert.equal(listing.status, 0, listing.stderr)
+  const names = listing.stdout.trim().split('\n').sort()
+  assert.deepEqual(names, ['deploy-bundle.mjs', 'deploy-server.mjs', 'deploy-server.sh',
+    'image-diagnostics.mjs', 'manifest.mjs', 'published-manifest.mjs'])
+  const unpacked = spawnSync('tar', ['-xf', archive, '-C', path], { encoding: 'utf8' })
+  assert.equal(unpacked.status, 0, unpacked.stderr)
+  for (const name of names) {
+    assert.equal(hash(fs.readFileSync(join(path, name))), hash(fs.readFileSync(join(root, 'docker/release', name))), name)
+  }
+  await import(pathToFileURL(join(path, 'deploy-server.mjs')).href)
+}))
+
 test('bundle binds version tag, SHA, pipeline, registry and exact committed file allowlist', () => {
   const value = bundle(), bytes = JSON.stringify(value)
   assert.deepEqual(parseBundle(bytes, value.release, hash(bytes)), value)
@@ -87,6 +109,77 @@ test('bundle binds version tag, SHA, pipeline, registry and exact committed file
   }
   assert.throws(() => parseBundle(bytes + ' ', value.release, hash(bytes)))
 })
+const extendedTools = process.env.RELEASE_EXTENDED_TOOLS_DIR
+const extendedBundle = process.env.RELEASE_EXTENDED_BUNDLE_DIR
+test('reviewed extended bundle loads real modules and preserves the diagnostic and bundle contracts', {
+  skip: !extendedTools && !extendedBundle && 'Requires reviewed extended deploy tools and bundle sources',
+}, () => asyncFixture(async path => {
+  assert.ok(extendedTools && extendedBundle, 'Both extended source directories are required')
+  for (const [file, digest] of [
+    ['deploy-server.mjs', '99e061b5a89eb63e4fb71587db61abd5162776e2053336c80ce0fa5e32757159'],
+    ['deploy-bundle.mjs', '08a1ed5c28376cf14b5c40bb85216db9c07b84b05215dfe2a93e44524908963e'],
+    ['manifest.mjs', 'e22863a88753ae27bc428444b5a4c4f58b7721b3a5b6bf516817504cd297e70d'],
+    ['published-manifest.mjs', '7a1b33c89ea28294c13f85c6e09c8171038fdf7d1f58b0b82911ddb491adb02a'],
+  ]) assert.equal(hash(fs.readFileSync(join(extendedTools, file))), digest, file)
+
+  const readCandidate = file => fs.readFileSync(join(extendedBundle, file), 'utf8')
+  const legacy = buildBundle(env, manifest, readCandidate)
+  const value = structuredClone(legacy)
+  const extension = 'docker/release/image-diagnostics.mjs'
+  const content = fs.readFileSync(join(extendedTools, 'image-diagnostics.mjs'), 'utf8')
+  value.files[extension] = { content, sha256: hash(content) }
+  const bytes = JSON.stringify(value)
+  const { destination } = installBundle(path, bytes, value.release, hash(bytes))
+  const importFile = (directory, file) => import(pathToFileURL(join(directory, file)).href)
+  await importFile(extendedTools, 'deploy-server.mjs')
+  const { imageFailureDiagnostic: extendedDiagnostic, parseBundle: extendedParse } = await importFile(extendedTools, 'deploy-bundle.mjs')
+  const { imageDiagnostic, imageStderr } = await importFile(destination, extension)
+  for (const module of ['state', 'coordinator', 'release-run', 'backup', 'coordinator-docker']) {
+    await importFile(destination, `docker/release/${module}.mjs`)
+    await importFile(extendedBundle, `docker/release/${module}.mjs`)
+  }
+
+  const valid = imageDiagnostic({ stage: 'php-pull', image: 'php', reference: manifest.images.php,
+    exitCode: 23, reason: 'registry-access', stderr: imageStderr('401 Unauthorized PRIVATE_CANARY') })
+  const sshOutput = stderr => diagnostic({ status: 1, stderr }, 'ssh-command', value)
+  const legacyDiagnostic = 'Production release failed [image-acquisition] stage=docker-version reason=platform'
+  for (const line of [legacyDiagnostic, valid]) {
+    assert.equal(extendedDiagnostic(line, env.CI_REGISTRY_IMAGE, manifest.images), line)
+    assert.ok(sshOutput(line).includes(line))
+  }
+  assert.doesNotMatch(valid, /PRIVATE_CANARY/)
+  for (const invalid of [valid + ' PRIVATE_CANARY', valid.replace('401 Unauthorized', 'PRIVATE_CANARY'),
+    'PRIVATE_CANARY ' + valid, valid.replace('docker pull', 'docker run'),
+    valid.replace(manifest.images.php, manifest.images.nginx),
+    valid.replace(manifest.images.php, manifest.images.php.replace(/b$/, 'c')),
+    valid.replace(env.CI_REGISTRY_IMAGE, 'foreign.example.test/pizza')]) {
+    assert.ok(!extendedDiagnostic(invalid, env.CI_REGISTRY_IMAGE, manifest.images))
+    assert.match(sshOutput(invalid), /unrecognized output withheld/)
+    assert.doesNotMatch(sshOutput(invalid), /PRIVATE_CANARY/)
+  }
+  assert.ok(!extendedDiagnostic(valid + '\n', env.CI_REGISTRY_IMAGE, manifest.images))
+  assert.match(diagnostic({ status: 1, stderr: valid }, 'ssh-command'), /unrecognized output withheld/)
+
+  const legacyBytes = JSON.stringify(legacy)
+  for (const parse of [parseBundle, extendedParse]) {
+    assert.deepEqual(parse(bytes, value.release, hash(bytes)), value)
+    assert.deepEqual(parse(legacyBytes, legacy.release, hash(legacyBytes)), legacy)
+    for (const changed of [{ pipeline: '124' }, { tag: 'v9.9.9' }, { sha: 'd'.repeat(40) }]) {
+      assert.throws(() => parse(bytes, { ...value.release, ...changed }, hash(bytes)))
+    }
+    assert.throws(() => parse(bytes, value.release, '0'.repeat(64)))
+    for (const edit of [
+      files => { files[extension].content += '\n' },
+      files => { files['docker/release/unlisted.mjs'] = files[extension] },
+      files => { delete files['docker/release/coordinator.mjs'] },
+    ]) {
+      const invalid = structuredClone(value)
+      edit(invalid.files)
+      const encoded = JSON.stringify(invalid)
+      assert.throws(() => parse(encoded, value.release, hash(encoded)))
+    }
+  }
+}))
 test('changed image digest is rejected against publication evidence even in a valid manifest', () => {
   const ids = ['sha256:' + 'b'.repeat(64), 'sha256:' + 'c'.repeat(64)]
   const evidence = ['php', 'nginx'].map((service, i) => ({ id: ids[i], digests: [manifest.images[service]] }))
@@ -314,34 +407,41 @@ test('diagnostics expose only fixed categories, process metadata and recognized 
   assert.doesNotMatch(diagnostic({ stderr: secret, code: secret, signal: secret }, 'bundle-build'), /PRIVATE_CANARY/)
   assert.match(diagnostic({ stderr: 'Validated bundle delivered. Manual first bootstrap is required; no production services were started.' }, 'ssh-command'), /Manual first bootstrap is required/)
 })
-test('server CLI and SSH retain only a complete safe image diagnostic and the Docker exit code', () => fixture(path => {
-  const line = 'Production release failed [image-acquisition] stage=nginx-pull image=nginx exit_code=23 reason=registry-access'
-  const value = buildBundle(env, manifest, file => {
-    if (file.endsWith('/coordinator.mjs')) return `export function backupRelease() { throw new Error(${JSON.stringify(line)}) }`
-    if (file.endsWith('/state.mjs')) return 'export function assertOperationLock() {}\nexport function checkCandidate() {}\nexport function readState() { return { current: { pipeline_id: "122" } } }'
-    if (file.endsWith('/backup.mjs')) return 'export const config = value => value'
-    if (file.endsWith('/coordinator-docker.mjs')) return 'export class DockerCoordinator {}'
-    if (file.endsWith('/release-run.mjs')) return 'export function continueRelease() { throw new Error("PRIVATE_CANARY") }'
-    return fs.readFileSync(join(root, file), 'utf8')
-  })
-  for (const [file, contents] of [['state/state.json', '{}'], ['runtime.env', 'PRIVATE_CANARY'], ['backup-settings.json', '{}']]) {
-    fs.writeFileSync(join(path, 'shared', file), contents, { mode: 0o600 })
-  }
-  const bytes = JSON.stringify(value)
-  const result = spawnSync('sh', [join(root, 'docker/release/deploy-server.sh'),
-    path, value.release.tag, value.release.sha, value.release.pipeline, value.release.registry, hash(bytes)],
-  { input: bytes, encoding: 'utf8' })
-  assert.equal(result.status, 1)
-  assert.equal(result.stderr.split('\n')[0], line)
-  const output = diagnostic(result, 'ssh-command')
-  assert.match(output, /server-command.*exit_code=1/)
-  assert.ok(output.includes(line))
-  for (const stderr of [line + ' PRIVATE_CANARY', 'PRIVATE_CANARY ' + line,
-    line.replace('registry-access', 'PRIVATE_CANARY'), line.replace('image=nginx', 'image=php')]) {
-    assert.match(diagnostic({ status: 1, stderr }, 'ssh-command'), /unrecognized output withheld/)
-  }
-  assert.doesNotMatch(output, /PRIVATE_CANARY/)
-}))
+for (const [kind, line] of [
+  ['image acquisition', 'Production release failed [image-acquisition] stage=nginx-pull image=nginx exit_code=23 reason=registry-access'],
+  ['detailed image acquisition', `Production release failed [image-acquisition] stage=nginx-pull image=nginx command="docker pull" reference=${manifest.images.nginx} exit_code=23 reason=registry-access docker_stderr="401 Unauthorized"`],
+  ['coordinator', 'Production release failed [coordinator] stage=compose-check'],
+]) {
+  test(`server CLI and SSH retain the safe ${kind} diagnostic and reject arbitrary output`, () => fixture(path => {
+    const value = buildBundle(env, manifest, file => {
+      if (file.endsWith('/coordinator.mjs')) return `export function backupRelease() { throw new Error(${JSON.stringify(line)}, { cause: new Error("PRIVATE_CANARY") }) }`
+      if (file.endsWith('/state.mjs')) return 'export function assertOperationLock() {}\nexport function checkCandidate() {}\nexport function readState() { return { current: { pipeline_id: "122" } } }'
+      if (file.endsWith('/backup.mjs')) return 'export const config = value => value'
+      if (file.endsWith('/coordinator-docker.mjs')) return 'export class DockerCoordinator {}'
+      if (file.endsWith('/release-run.mjs')) return 'export function continueRelease() { throw new Error("PRIVATE_CANARY") }'
+      return fs.readFileSync(join(root, file), 'utf8')
+    })
+    for (const [file, contents] of [['state/state.json', '{}'], ['runtime.env', 'PRIVATE_CANARY'], ['backup-settings.json', '{}']]) {
+      fs.writeFileSync(join(path, 'shared', file), contents, { mode: 0o600 })
+    }
+    const bytes = JSON.stringify(value)
+    const result = spawnSync('sh', [join(root, 'docker/release/deploy-server.sh'),
+      path, value.release.tag, value.release.sha, value.release.pipeline, value.release.registry, hash(bytes)],
+    { input: bytes, encoding: 'utf8' })
+    assert.equal(result.status, 1)
+    assert.equal(result.stderr.split('\n')[0], line)
+    const output = diagnostic(result, 'ssh-command', value)
+    assert.match(output, /server-command.*exit_code=1/)
+    assert.ok(output.includes(line))
+    const invalid = kind.endsWith('image acquisition')
+      ? [line.replace('registry-access', 'PRIVATE_CANARY'), line.replace('image=nginx', 'image=php')]
+      : [line.replace('compose-check', 'PRIVATE_CANARY')]
+    for (const stderr of [line + ' PRIVATE_CANARY', 'PRIVATE_CANARY ' + line, ...invalid]) {
+      assert.match(diagnostic({ status: 1, stderr }, 'ssh-command', value), /unrecognized output withheld/)
+    }
+    assert.doesNotMatch(output, /PRIVATE_CANARY/)
+  }))
+}
 
 test('spawn diagnostics preserve null status, allowed system codes and signals without arbitrary output', () => {
   const secret = 'PRIVATE_CANARY'

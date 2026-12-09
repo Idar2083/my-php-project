@@ -11,6 +11,10 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
+/**
+ * @property int|null $checkout_order_id
+ * @property bool $checkout_modified
+ */
 class Cart extends Model
 {
     /** @use HasFactory<CartFactory> */
@@ -19,6 +23,8 @@ class Cart extends Model
     public const int MAX_PIZZAS = 10;
 
     public const int MAX_DRINKS = 20;
+
+    public const int MAX_ITEMS = 30;
 
     protected $fillable = [
         'user_id',
@@ -38,6 +44,23 @@ class Cart extends Model
     public function items(): HasMany
     {
         return $this->hasMany(CartItem::class);
+    }
+
+    public function markCheckoutModified(): void
+    {
+        if ($this->checkout_order_id !== null && !$this->checkout_modified) {
+            $this->checkout_modified = true;
+            $this->save();
+        }
+    }
+
+    public function releaseCheckout(): void
+    {
+        if ($this->checkout_order_id !== null) {
+            $this->checkout_order_id = null;
+            $this->checkout_modified = false;
+            $this->save();
+        }
     }
 
     protected static function newFactory(): CartFactory

@@ -25,12 +25,28 @@ x-app-production-environment: &app-production-environment
   DB_USERNAME: ${DB_USERNAME:?Set DB_USERNAME for production}
   DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD for production}
 
-  AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER for production}
-  AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD for production}
   AWS_DEFAULT_REGION: us-east-1
   AWS_BUCKET: ${MINIO_BUCKET:?Set MINIO_BUCKET for production}
   AWS_ENDPOINT: http://minio:9000
   AWS_USE_PATH_STYLE_ENDPOINT: "true"
+
+x-storage-app-environment: &storage-app-environment
+  AWS_ACCESS_KEY_ID: ${MINIO_APP_USER:?Set MINIO_APP_USER for production}
+  AWS_SECRET_ACCESS_KEY: ${MINIO_APP_PASSWORD:?Set MINIO_APP_PASSWORD for production}
+
+x-yookassa-environment: &yookassa-environment
+  YOOKASSA_ISOLATED_TEST_ENVIRONMENT: "false"
+  YOOKASSA_TEST_DATABASE_MARKER: ""
+  YOOKASSA_MODE: ${YOOKASSA_MODE:-disabled}
+  YOOKASSA_DEMO_TEST_CHECKOUT: ${YOOKASSA_DEMO_TEST_CHECKOUT:-false}
+  YOOKASSA_DEMO_TEST_USER_IDS: "${YOOKASSA_DEMO_TEST_USER_IDS:-}"
+  YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:-}
+  YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:-}
+  YOOKASSA_API_BASE_URL: ${YOOKASSA_API_BASE_URL:-https://api.yookassa.ru}
+  YOOKASSA_TIMEOUT: ${YOOKASSA_TIMEOUT:-35}
+  YOOKASSA_CONNECT_TIMEOUT: ${YOOKASSA_CONNECT_TIMEOUT:-5}
+  YOOKASSA_PUBLIC_BASE_URL: ${YOOKASSA_PUBLIC_BASE_URL:-}
+  YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
 
 services:
   php:
@@ -40,7 +56,7 @@ services:
       dockerfile: docker/php/Dockerfile
       target: prod
     environment:
-      <<: *app-production-environment
+      <<: [*app-production-environment, *storage-app-environment, *yookassa-environment]
     restart: unless-stopped
     volumes: !reset []
     healthcheck:
@@ -62,6 +78,8 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   report-worker:
     healthcheck:
@@ -81,7 +99,7 @@ services:
     command:
       - /usr/local/bin/entrypoint.worker.sh
     environment:
-      <<: *app-production-environment
+      <<: [*app-production-environment, *storage-app-environment]
     restart: unless-stopped
     volumes: !reset []
     depends_on:
@@ -93,6 +111,8 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   outbox-worker:
     healthcheck:
@@ -135,7 +155,7 @@ services:
         - CMD
         - php
         - -r
-        - 'exit(str_replace("\0", " ", file_get_contents("/proc/1/cmdline")) === "php /usr/local/bin/scheduler.php " ? 0 : 1);'
+        - 'if (str_replace("\0", " ", file_get_contents("/proc/1/cmdline")) !== "php /usr/local/bin/scheduler.php ") exit(1); foreach (explode(" ", trim(file_get_contents("/proc/1/task/1/children"))) as $$pid) { $$args = explode("\0", (string) @file_get_contents("/proc/$$pid/cmdline")); if (in_array("queue:work", $$args, true) && in_array("--queue=payments", $$args, true)) exit(0); } exit(1);'
       interval: 5s
       timeout: 3s
       retries: 5
@@ -149,7 +169,7 @@ services:
       - /usr/local/bin/scheduler.php
     stop_grace_period: 70s
     environment:
-      <<: *app-production-environment
+      <<: [*app-production-environment, *yookassa-environment]
     restart: unless-stopped
     volumes: !reset []
     depends_on:
@@ -251,6 +271,8 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER for production}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD for production}
       MINIO_BUCKET: ${MINIO_BUCKET:?Set MINIO_BUCKET for production}
+      MINIO_APP_USER: ${MINIO_APP_USER:?Set MINIO_APP_USER for production}
+      MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:?Set MINIO_APP_PASSWORD for production}
 
 volumes:
   pg_data_prod:

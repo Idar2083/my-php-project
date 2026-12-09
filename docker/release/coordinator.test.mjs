@@ -39,14 +39,14 @@ function execute(directory, code = '') {
       import {fixtureFailure} from ${JSON.stringify(new URL('./release-test-diagnostics.mjs', import.meta.url).href)};
       import {prepareBackup} from ${JSON.stringify(coordinatorUrl)};
       import {DockerCoordinator} from ${JSON.stringify(new URL('./coordinator-docker.mjs', import.meta.url).href)};
-      import {imageFailureDiagnostic} from ${JSON.stringify(new URL('./deploy-bundle.mjs', import.meta.url).href)};
+      import {imageFailureDiagnostic, releaseFailureDiagnostic} from ${JSON.stringify(new URL('./deploy-bundle.mjs', import.meta.url).href)};
       import {FakeCoordinator} from ${JSON.stringify(fakeUrl)};
       const directory=process.env.TEST_DIRECTORY;
       const manifest=JSON.parse(fs.readFileSync(directory+'/manifest.json','utf8'));
       const driver=new FakeCoordinator(directory+'/fixture.json');
       ${code}
       try { prepareBackup(directory,manifest,'unused-bundle','unused-runtime',directory+'/backup',driver) }
-      catch(error) {process.stderr.write(imageFailureDiagnostic(error.message) ?? fixtureFailure(error, 'prepareBackup'));process.exitCode=1}
+      catch(error) {process.stderr.write(imageFailureDiagnostic(error.message) ?? releaseFailureDiagnostic(error.message) ?? fixtureFailure(error, 'prepareBackup'));process.exitCode=1}
     ` },
   })
 }
@@ -76,7 +76,10 @@ test('prepare-backup checks before pulling/stopping, preserves releases and retr
 for (const failure of ['check', 'snapshot', 'pull:php', 'image:php', 'pull:nginx', 'image:nginx', 'inventory', 'tools', 'estimate']) {
   test(`${failure} failure never stops writers; same release can resume`, () => fixture(directory => {
     change(directory, { fail: failure })
-    assert.equal(execute(directory).status, 1)
+    const failed = execute(directory)
+    assert.equal(failed.status, 1)
+    if (failure === 'check') assert.match(failed.stderr, /\[coordinator\] stage=compose-check$/)
+    if (failure === 'snapshot') assert.match(failed.stderr, /\[coordinator\] stage=source-inventory$/)
     assert.deepEqual(read(directory).stops, [])
     assert.deepEqual(read(directory, 'state.json').current, baseline.current)
     const phase = read(directory, 'state.json').operation?.phase
@@ -420,7 +423,9 @@ console.log(${JSON.stringify(JSON.stringify(config))});
   assert.equal(calls.php, manifest.images.php)
   assert.deepEqual(calls.args.slice(-3), ['config', '--format', 'json'])
   fs.writeFileSync(join(directory, 'docker'), '#!/bin/sh\necho controlled-secret-canary >&2\nexit 42\n', { mode: 0o700 })
-  assert.throws(() => driver.check(baseline, manifest, directory, '/unused/runtime'), error => !error.message.includes('controlled-secret-canary'))
+  assert.throws(() => driver.check(baseline, manifest, directory, '/unused/runtime'), { message: 'COMPOSE_RENDER_FAILED' })
+  fs.writeFileSync(join(directory, 'docker'), '#!/bin/sh\necho "required variable MINIO_APP_PASSWORD is missing a value: controlled-secret-canary" >&2\nexit 1\n', { mode: 0o700 })
+  assert.throws(() => driver.check(baseline, manifest, directory, '/unused/runtime'), { message: 'MISSING_MINIO_APP_PASSWORD' })
 }))
 
 test('Docker adapter rejects a candidate image built for another OS or architecture', () => {

@@ -25,7 +25,10 @@ class UpdateProductRequest extends FormRequest
             'price' => ['sometimes', 'numeric', 'min:0', 'max:' . Product::MAX_PRICE, 'regex:/^\d+(?:\.\d{1,2})?$/D'],
             'category' => ['sometimes', 'string', 'max:255', new SupportedProductCategory()],
             'description' => ['nullable', 'string', 'max:1000'],
-            'weight' => ['sometimes', 'numeric', 'min:0.001', 'max:99.999', 'decimal:0,3'],
+            'weight' => ['sometimes', 'nullable', 'numeric'],
+            'weight_g' => ['sometimes', 'nullable', 'integer'],
+            'volume_ml' => ['sometimes', 'nullable', 'integer'],
+            'image' => ['sometimes', 'nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'extensions:jpg,jpeg,png,webp', 'max:5120'],
         ];
     }
 }

@@ -3,7 +3,7 @@ import { useServerCart } from '../src/useServerCart.js'
 import { ApiError } from '../src/api/client.js'
 
 const response = (quantity, user_id = 1) => ({
-  data: { user_id, items: quantity ? [{ id: 2, quantity, product: { id: 7, price: 10 } }] : [] },
+  data: { user_id, items: quantity ? [{ id: 2, quantity, product: { id: 7, price: 10, category: 'pizza' } }] : [] },
 })
 
 afterEach(() => vi.useRealTimers())

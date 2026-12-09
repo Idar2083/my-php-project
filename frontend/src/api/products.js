@@ -22,7 +22,10 @@ export function parseProductPage(document) {
       typeof product.price === 'number' && Number.isFinite(product.price) &&
       typeof product.category === 'string' &&
       (product.description === null || typeof product.description === 'string') &&
-      typeof product.weight === 'string',
+      (product.weight === null || typeof product.weight === 'string') &&
+      (product.weight_g === undefined || product.weight_g === null || (Number.isSafeInteger(product.weight_g) && product.weight_g > 0)) &&
+      (product.volume_ml === undefined || product.volume_ml === null || (Number.isSafeInteger(product.volume_ml) && product.volume_ml > 0)) &&
+      (product.image_url === undefined || product.image_url === null || typeof product.image_url === 'string'),
     )
   ) {
     throw new Error('Некорректный ответ каталога')

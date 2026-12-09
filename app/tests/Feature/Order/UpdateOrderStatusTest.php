@@ -8,7 +8,9 @@ use App\Modules\Auth\Domain\Models\User;
 use App\Modules\Cart\Domain\Models\Cart;
 use App\Modules\Cart\Domain\Models\CartItem;
 use App\Modules\Catalog\Domain\Models\Product;
+use App\Modules\Order\Application\Services\OrderService;
 use App\Modules\Order\Domain\Enums\OrderStatus;
+use App\Modules\Order\Domain\Models\DTO\AddressDto;
 use App\Modules\Order\Domain\Models\Order;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Symfony\Component\HttpFoundation\Response;
@@ -180,22 +182,13 @@ final class UpdateOrderStatusTest extends TestCase
             )
             ->create();
 
-        $response = $this->postJson(
-            '/api/orders',
-            [
-                'delivery_method' => 'delivery',
-                'region' => 'Moscow Region',
-                'city' => 'Moscow',
-                'street' => 'Tverskaya',
-                'house' => '1',
-                'postal_code' => '125009',
-            ],
-        );
-
-        $response->assertCreated();
-
-        return Order::query()->findOrFail(
-            $response->json('data.id'),
-        );
+        return app(OrderService::class)->create($this->user, AddressDto::fromArray([
+            'delivery_method' => 'delivery',
+            'region' => 'Moscow Region',
+            'city' => 'Moscow',
+            'street' => 'Tverskaya',
+            'house' => '1',
+            'postal_code' => '125009',
+        ]));
     }
 }

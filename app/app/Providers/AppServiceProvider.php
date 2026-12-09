@@ -100,6 +100,10 @@ class AppServiceProvider extends ServiceProvider
                 Limit::perMinute(5)->by('login-account:' . hash('sha256', $identity . '|' . $request->ip())),
             ];
         });
+        RateLimiter::for('yookassa-webhook', static fn (Request $request): Limit => Limit::perMinute(
+            (int) config('yookassa.webhook_requests_per_minute'),
+        )->by('yookassa-webhook:' . $request->ip()));
+
         RateLimiter::for('register', static fn (Request $request): Limit => Limit::perMinute(5)->by('register:' . $request->ip()));
 
         Product::observe(ProductObserver::class);

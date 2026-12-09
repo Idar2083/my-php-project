@@ -13,8 +13,9 @@ afterEach(() => {
   localStorage.clear()
   sessionStorage.clear()
 })
-const order = { id: 9, status: 'created', total_price: '25.00', items: [{ id: 1, product_id: 7, product_name: 'Original pizza', price: '12.50', quantity: 2 }], delivery_method: 'delivery', address: { city: 'City' } }
+const order = { id: 9, status: 'created', payment_method: 'online', total_price: '25.00', items: [{ id: 1, product_id: 7, product_name: 'Original pizza', price: '12.50', quantity: 2 }], delivery_method: 'delivery', address: { city: 'City' } }
 const cart = { id: 1, user_id: 1, items: [{ id: 2, product_id: 7, quantity: 2, product: { ...product, price: 12.5 } }] }
+const payment = { order_id: 9, status: 'pending' }
 function reply(data, status = 200) { return { ok: status < 400, status, json: async () => data } }
 async function click(text) {
   const button = text === 'Корзина' ? wrapper.find('.cart-link')
@@ -36,6 +37,7 @@ async function login(role = 'user') {
     if (url.endsWith('/me')) return reply({}, 401)
     if (url.endsWith('/logout')) return reply({ message: 'Logged out' })
     if (url.endsWith('/cart')) return reply({ data: cart })
+    if (url.endsWith('/orders/checkout-options')) return reply({ online_payment_available: true })
     if (url.split('?')[0].endsWith('/orders')) return reply({ data: [order] })
     return reply({}, 404)
   })
@@ -48,6 +50,144 @@ async function login(role = 'user') {
   await vi.waitFor(() => expect(wrapper.get('.cart-link').text()).toBe('Корзина (2)'))
   return fetch
 }
+
+describe('storefront navigation', () => {
+  it('shows the four primary links, honest empty news state, and the about page', async () => {
+    vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage())))
+    wrapper = mount(App)
+    await flushPromises()
+    for (const link of ['Главная', 'Каталог', 'Новости', 'О нас', 'Войти', 'Регистрация']) {
+      expect(wrapper.text()).toContain(link)
+    }
+    await click('Новости')
+    expect(wrapper.get('.info-empty').text()).toContain('Публикаций пока нет')
+    await click('О нас')
+    expect(wrapper.get('.about-grid').text()).toContain('Получение заказа')
+  })
+
+  it('searches and sorts the complete multi-page product list', async () => {
+    const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад', price: 7 }
+    const fetch = vi.fn(async url => {
+      if (url.endsWith('/me')) return reply({}, 401)
+      if (url.endsWith('page=1')) return reply(productPage([product], { per_page: 1, last_page: 2, total: 2 }))
+      if (url.endsWith('page=2')) return reply(productPage([drink], { current_page: 2, per_page: 1, last_page: 2, total: 2 }))
+      throw new Error(`Unexpected request ${url}`)
+    })
+    vi.stubGlobal('fetch', fetch)
+    wrapper = mount(App)
+    await flushPromises()
+    await click('Каталог')
+    await flushPromises()
+    expect(wrapper.get('.count').text()).toContain('2 товаров')
+    await wrapper.get('[name="product-search"]').setValue('лимонад')
+    expect(wrapper.findAll('.product-body h2').map(node => node.text())).toEqual([drink.name])
+    await wrapper.get('[name="product-search"]').setValue('')
+    await wrapper.get('[name="product-sort"]').setValue('price-asc')
+    expect(wrapper.findAll('.product-body h2').map(node => node.text())).toEqual([drink.name])
+    await click('Далее')
+    expect(wrapper.findAll('.product-body h2').map(node => node.text())).toEqual([product.name])
+    expect(fetch.mock.calls.filter(([url]) => url.includes('/products')).map(([url]) => url))
+      .toEqual(['/api/products?page=1', '/api/products?page=2'])
+  })
+
+  it('filters categories across catalog pages and keeps the selection on navigation', async () => {
+    const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад' }
+    const fetch = vi.fn(async url => {
+      if (url.endsWith('/me')) return reply({}, 401)
+      if (url.endsWith('page=1')) return reply(productPage([product], { per_page: 1, last_page: 2, total: 2 }))
+      if (url.endsWith('page=2')) return reply(productPage([drink], { current_page: 2, per_page: 1, last_page: 2, total: 2 }))
+      throw new Error(`Unexpected request ${url}`)
+    })
+    vi.stubGlobal('fetch', fetch)
+    wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.find('#store-menu').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Выбор из меню')
+    expect(fetch.mock.calls.filter(([url]) => url.includes('/products'))).toHaveLength(0)
+    await wrapper.get('.home-categories button:nth-of-type(2)').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.menu-results .count').text()).toContain('Найдено: 1')
+    expect(wrapper.get('#store-menu article h2').text()).toBe(drink.name)
+
+    await click('Главная')
+    expect(wrapper.find('#store-menu').exists()).toBe(false)
+    await click('Каталог')
+    expect(wrapper.get('#store-menu article h2').text()).toBe(drink.name)
+    expect(fetch.mock.calls.filter(([url]) => url.includes('/products')).map(([url]) => url))
+      .toEqual(['/api/products?page=1', '/api/products?page=2'])
+  })
+
+  it('does not present category art as an individual product photo in the catalog and cart', async () => {
+    vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage())))
+    wrapper = mount(App)
+    await flushPromises()
+    await click('Каталог')
+    expect(wrapper.find('.product-photo figcaption').exists()).toBe(false)
+    expect(wrapper.get('.product-photo-frame').text()).toBe('Фото товара не добавлено')
+    await click('В корзину')
+    await vi.waitFor(() => expect(wrapper.get('.cart-link').text()).toBe('Корзина (1)'))
+    await click('Корзина')
+    expect(wrapper.get('.cart-line .product-photo-frame').text()).toBe('Фото товара не добавлено')
+  })
+
+  it('passes the API image_url to the catalog photo and keeps the placeholder on load error', async () => {
+    const imageUrl = '/api/products/7/image/0123456789abcdef'
+    const productWithImage = { ...product, image_url: imageUrl }
+    vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage([productWithImage]))))
+    wrapper = mount(App)
+    await flushPromises()
+    await click('Каталог')
+
+    const image = wrapper.get('#store-menu .product-photo img')
+    expect(image.attributes('src')).toBe(imageUrl)
+    expect(image.attributes('alt')).toContain(productWithImage.name)
+    await image.trigger('error')
+    expect(wrapper.get('#store-menu .product-photo-missing').text()).toContain('Не удалось загрузить фотографию')
+  })
+
+  it('displays drink volume separately from food mass', async () => {
+    const pizza = { ...product, weight_g: 550 }
+    const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад', weight_g: null, volume_ml: 330 }
+    vi.stubGlobal('fetch', vi.fn(async url => {
+      if (url.endsWith('/me')) return reply({}, 401)
+      return reply(productPage([pizza, drink]))
+    }))
+    wrapper = mount(App)
+    await flushPromises()
+    await click('Каталог')
+
+    const cards = wrapper.findAll('#store-menu .product-body')
+    expect(cards[0].text()).toContain('Масса: 550 г')
+    await wrapper.get('[aria-label="Категории"] button:nth-of-type(3)').trigger('click')
+    expect(wrapper.get('#store-menu .product-body').text()).toContain('Объём: 330 мл')
+    expect(wrapper.get('#store-menu .product-body').text()).not.toContain('Масса:')
+  })
+
+  it('resets catalog scroll from the home page and restores it from the cart', async () => {
+    vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage())))
+    const original = Object.getOwnPropertyDescriptor(document, 'scrollingElement')
+    const scrolling = { scrollTop: 0 }
+    Object.defineProperty(document, 'scrollingElement', { configurable: true, value: scrolling })
+    try {
+      wrapper = mount(App, { attachTo: document.body })
+      await flushPromises()
+      await click('Каталог')
+      vi.stubGlobal('scrollY', 640)
+      await click('Корзина')
+      await click('Перейти в каталог')
+      expect(scrolling.scrollTop).toBe(640)
+
+      await click('Главная')
+      await wrapper.get('.hero-cta').trigger('click')
+      expect(scrolling.scrollTop).toBe(0)
+      expect(document.activeElement).toBe(wrapper.get('#store-menu h1').element)
+    } finally {
+      if (original) Object.defineProperty(document, 'scrollingElement', original)
+      else Reflect.deleteProperty(document, 'scrollingElement')
+    }
+  })
+})
 
 describe('buyer and administrator UI', () => {
   it('signs in with a cookie session, guards admin UI, loads the server cart, and logs out', async () => {
@@ -91,6 +231,7 @@ describe('buyer and administrator UI', () => {
     })
     vi.stubGlobal('fetch', request)
     wrapper = mount(App); await flushPromises()
+    await click('Каталог')
     await click('В корзину')
     await vi.waitFor(() => expect(wrapper.get('.cart-link').text()).toBe('Корзина (1)'))
     wrapper.unmount()
@@ -192,14 +333,14 @@ describe('buyer and administrator UI', () => {
     window.dispatchEvent(new StorageEvent('storage', { key: 'pizza.session.changed', newValue: 'new-account' }))
     if (resolveCheck) resolveCheck(reply(buyer))
     if (finishImport) finishImport(phase === 'late error' ? reply({}, 401) : reply({ data: cart }))
-    await vi.waitFor(() => expect(wrapper.get('.account-name').text()).toBe('Next buyer'))
+    await vi.waitFor(() => expect(wrapper.get('.account-name').text()).toContain('Next buyer'))
     await click('Корзина')
     await vi.waitFor(() => expect(wrapper.get('.guest-transfer output').text()).toBe('1'))
     expect(fetch.mock.calls.filter(([url]) => url.endsWith('/cart/import')))
       .toHaveLength(phase === 'before POST' ? 0 : 1)
   })
 
-  it('adds to the authenticated cart, submits only address fields once and shows the confirmed order', async () => {
+  it('adds to the authenticated cart, submits the address and online payment method once and shows the unpaid order', async () => {
     const fetch = await login()
     const base = fetch.getMockImplementation()
     let finish
@@ -218,10 +359,12 @@ describe('buyer and administrator UI', () => {
     await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
     const sent = fetch.mock.calls.filter(([url, options]) => url.endsWith('/orders') && options.method === 'POST')
     expect(sent).toHaveLength(1)
-    expect(Object.keys(JSON.parse(sent[0][1].body)).sort()).toEqual(['city', 'delivery_method', 'house', 'postal_code', 'region', 'street'])
+    expect(Object.keys(JSON.parse(sent[0][1].body)).sort()).toEqual(['city', 'delivery_method', 'house', 'payment_method', 'postal_code', 'region', 'street'])
+    expect(JSON.parse(sent[0][1].body).payment_method).toBe('online')
+    expect(sent[0][1].headers['Idempotency-Key']).toMatch(/^[0-9a-f-]{36}$/)
     expect(wrapper.get('fieldset').attributes('disabled')).toBeDefined()
-    finish(reply({ data: order })); await flushPromises()
-    expect(wrapper.text()).toContain('Заказ №9 оформлен')
+    finish(reply({ data: order, payment })); await flushPromises()
+    expect(wrapper.text()).toContain('Оплата пока не подтверждена')
     expect(wrapper.text()).toContain('Original pizza')
     await click('Выйти')
     expect(wrapper.text()).toContain('Корзина (0)')
@@ -237,9 +380,10 @@ describe('buyer and administrator UI', () => {
 
   it('returns to sign-in after an expired session', async () => {
     const fetch = await login()
-    fetch.mockResolvedValueOnce(reply({}, 401))
+    const base = fetch.getMockImplementation()
+    fetch.mockImplementation((url, options) => url === '/api/cart' ? Promise.resolve(reply({}, 401)) : base(url, options))
     await click('Корзина')
-    expect(wrapper.find('[name=password]').exists()).toBe(true)
+    await vi.waitFor(() => expect(wrapper.find('[name=password]').exists()).toBe(true))
     expect(wrapper.text()).toContain('Сессия завершена')
   })
 
@@ -258,6 +402,7 @@ describe('buyer and administrator UI', () => {
       : base(url, options))
     await click('Корзина')
     await click('Оформить заказ')
+    await vi.waitFor(() => expect(wrapper.get('h1').text()).toBe('Оформление заказа'))
     await wrapper.get('[name=city]').setValue('Томск')
     await wrapper.get('form').trigger('submit')
     await vi.waitFor(() => expect(wrapper.get('[role=alert]').exists()).toBe(true))
@@ -267,7 +412,7 @@ describe('buyer and administrator UI', () => {
       expect(wrapper.get('#checkout-postal_code').text()).toBe('Укажите индекс.')
       expect(wrapper.text()).not.toContain('создан ли заказ')
     } else {
-      expect(wrapper.text()).toContain('создан ли заказ')
+      expect(wrapper.text()).toContain(status === 503 ? 'Онлайн-оплата временно недоступна' : 'создан ли заказ')
       expect(wrapper.text()).toContain('История заказов')
       expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeDefined()
     }
@@ -279,6 +424,7 @@ describe('buyer and administrator UI', () => {
     let posted = false
     fetch.mockImplementation(async (url, options) => {
       if (url.endsWith('/orders') && options.method === 'POST') {
+        if (posted) return reply({ data: order, payment }, created ? 200 : 201)
         posted = true
         throw new Error('response lost')
       }
@@ -299,20 +445,67 @@ describe('buyer and administrator UI', () => {
     await click('История заказов')
     if (created) {
       await click('Подробнее о заказе №9')
-      await click('Подтвердить заказ из этой отправки')
-      expect(wrapper.get('h1').text()).toBe('Заказ оформлен')
-      expect(wrapper.get('.order-detail').text()).toContain('Original pizza')
-      expect(sessionStorage.getItem('pizza.order-review.1')).toBeNull()
+      expect(wrapper.text()).not.toContain('Подтвердить заказ из этой отправки')
+      expect(sessionStorage.getItem('pizza.order-review.1')).not.toBeNull()
     } else {
       expect(wrapper.text()).toContain('Заказов пока нет')
-      expect(wrapper.text()).not.toContain('Заказ оформлен')
-      await click('Корзина')
-      await click('Оформить заказ')
-      expect(wrapper.get('[name=city]').element.value).toBe('Томск')
-      expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeDefined()
     }
-    expect(fetch.mock.calls.filter(([url, options]) => url.endsWith('/orders') && options.method === 'POST'))
-      .toHaveLength(1)
+    await click('Вернуться к оформлению')
+    expect(wrapper.get('[name=city]').element.value).toBe('Томск')
+    expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeDefined()
+    await click('Повторить отправку заказа')
+    expect(wrapper.get('h1').text()).toBe('Оплата заказа')
+    expect(sessionStorage.getItem('pizza.order-review.1')).toBeNull()
+    const sends = fetch.mock.calls.filter(([url, options]) => url.endsWith('/orders') && options.method === 'POST')
+    expect(sends).toHaveLength(2)
+    expect(sends[1][1].headers['Idempotency-Key']).toBe(sends[0][1].headers['Idempotency-Key'])
+    expect(sends[1][1].body).toBe(sends[0][1].body)
+  })
+
+  it('hides delivery fields for pickup, sends no address and shows the configured location', async () => {
+    const fetch = await login()
+    const base = fetch.getMockImplementation()
+    fetch.mockImplementation((url, options) => {
+      if (url.endsWith('/orders/checkout-options')) return Promise.resolve(reply({ online_payment_available: true, pickup_address: 'Точка на Ленина' }))
+      if (url.endsWith('/orders') && options.method === 'POST') {
+        return Promise.resolve(reply({ data: { ...order, delivery_method: 'pickup', address: null, pickup_address: 'Точка на Ленина' }, payment }, 201))
+      }
+      return base(url, options)
+    })
+    await click('Корзина')
+    await click('Оформить заказ')
+    expect(wrapper.find('[name=payment_method]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Тестовая онлайн-оплата через YooKassa')
+    for (const [name, token] of Object.entries({ region: 'address-level1', city: 'address-level2', street: 'address-line1', apartment: 'address-line2', postal_code: 'postal-code' })) {
+      expect(wrapper.get(`[name=${name}]`).attributes('autocomplete')).toBe(token)
+    }
+    await wrapper.get('[name=city]').setValue('Томск')
+    await wrapper.get('[name=delivery_method]').setValue('pickup')
+    expect(wrapper.find('.address-fields').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Точка на Ленина')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.get('h1').text()).toBe('Оплата заказа'))
+    const sent = fetch.mock.calls.find(([url, options]) => url.endsWith('/orders') && options.method === 'POST')[1]
+    expect(JSON.parse(sent.body)).toEqual({ delivery_method: 'pickup', payment_method: 'online' })
+    expect(wrapper.get('.order-detail').text()).toContain('Точка на Ленина')
+  })
+
+  it('blocks guest cart increases at the category limit and allows reductions', async () => {
+    localStorage.setItem('pizza.guest-cart', JSON.stringify([{ product, quantity: 10 }]))
+    vi.stubGlobal('fetch', vi.fn(async url => url.endsWith('/me') ? reply({}, 401) : reply(productPage())))
+    wrapper = mount(App)
+    await flushPromises()
+    await vi.waitFor(() => expect(wrapper.get('.cart-link').text()).toBe('Корзина (10)'))
+    await click('Каталог')
+    await vi.waitFor(() => expect(wrapper.get('.product-add').attributes('disabled')).toBeDefined())
+    expect(wrapper.get('.stepper button:last-child').attributes('disabled')).toBeDefined()
+    await click('Корзина')
+    expect(wrapper.get('.stepper button:last-child').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('.stepper button:first-child').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('button[aria-label^="Удалить"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('Достигнут лимит')
+    await wrapper.get('.stepper button:first-child').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('.stepper button:last-child').attributes('disabled')).toBeUndefined())
   })
 
   it('updates quantities and deletes using item IDs, and shows an empty server cart', async () => {

@@ -4,13 +4,18 @@
     {
       "Effect": "Allow",
       "Action": ["s3:ListBucket"],
-      "Resource": ["arn:aws:s3:::reports"],
-      "Condition": {"StringLike": {"s3:prefix": ["reports/*"]}}
+      "Resource": ["arn:aws:s3:::__BUCKET__"],
+      "Condition": {"StringLike": {"s3:prefix": ["reports/*", "product-images/*"]}}
     },
     {
       "Effect": "Allow",
       "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"],
-      "Resource": ["arn:aws:s3:::reports/reports/*"]
+      "Resource": ["arn:aws:s3:::__BUCKET__/reports/*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload", "s3:DeleteObject"],
+      "Resource": ["arn:aws:s3:::__BUCKET__/product-images/*"]
     }
   ]
 }
