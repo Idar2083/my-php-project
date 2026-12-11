@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace App\Modules\Order\Presentation\Requests;
 
 use App\Http\Requests\ApiRequest;
-use App\Modules\Auth\Domain\Models\User;
 use App\Modules\Order\Domain\TestPaymentEnvironment;
 
 class StoreOrderRequest extends ApiRequest
@@ -15,16 +14,12 @@ class StoreOrderRequest extends ApiRequest
      */
     public function rules(): array
     {
-        /** @var User $user */
-        $user = $this->user();
-        $manualAvailable = TestPaymentEnvironment::allowsManualCheckoutFor($user->id);
-        // A keyed manual replay can still match its saved order after the buyer is admitted.
-        $manualRequestAllowed = $manualAvailable || TestPaymentEnvironment::usesDemoCheckout();
+        $manualAvailable = TestPaymentEnvironment::allowsManualCheckout();
 
         return [
             'checkout_key' => [$manualAvailable && $this->input('payment_method') !== 'online' ? 'nullable' : 'required', 'uuid'],
             'checkout_cart' => ['nullable', 'string', 'max:2048'],
-            'payment_method' => ['sometimes', 'required', $manualRequestAllowed ? 'in:manual,online' : 'in:online'],
+            'payment_method' => ['sometimes', 'required', $manualAvailable ? 'in:manual,online' : 'in:online'],
             'region' => ['exclude_if:delivery_method,pickup', 'required', 'string', 'max:255'],
             'city' => ['exclude_if:delivery_method,pickup', 'required', 'string', 'max:255'],
             'street' => ['exclude_if:delivery_method,pickup', 'required', 'string', 'max:255'],

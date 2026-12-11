@@ -22,7 +22,7 @@ final class PaymentCreationResource extends JsonResource
         $error = $result['error'];
         $user = $request->user();
         $actionsAllowed = $user instanceof User && config('yookassa.mode') === 'test'
-            && TestPaymentEnvironment::allowsSubmissionFor($user->id);
+            && TestPaymentEnvironment::allowsReconciliation();
 
         $needsReview = $payment->needsReviewBeforeSubmission();
         $canResume = $actionsAllowed && $payment->status === PaymentStatus::PENDING && !$needsReview;

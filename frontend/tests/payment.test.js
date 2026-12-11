@@ -25,7 +25,7 @@ function mountShop(overrides) {
     if (response !== undefined) return response
     if (url === '/api/me') return reply(profile)
     if (url === '/api/cart') return reply({ data: cart })
-    if (url === '/api/orders/checkout-options') return reply({ online_payment_available: true })
+    if (url === '/api/orders/checkout-options') return reply({ online_payment_available: true, manual_checkout_available: true })
     if (url.includes('/products')) return reply(productPage())
     throw new Error(`Unexpected request ${url}`)
   })
@@ -39,15 +39,18 @@ async function click(label) {
   await button.trigger('click')
   await flushPromises()
 }
-async function startOnlineCheckout() {
+async function startCheckout() {
   await flushPromises()
   await wrapper.get('.cart-link').trigger('click')
   await flushPromises()
   await click('Оформить заказ')
-  expect(wrapper.find('[name=payment_method]').exists()).toBe(false)
   for (const field of ['region', 'city', 'street', 'house', 'postal_code']) {
     await wrapper.get(`[name=${field}]`).setValue('Value')
   }
+}
+async function startOnlineCheckout() {
+  await startCheckout()
+  await wrapper.get('[name=payment_method][value=online]').setValue(true)
 }
 beforeEach(() => {
   document.cookie = 'XSRF-TOKEN=checkout-test'
@@ -63,7 +66,10 @@ afterEach(() => {
 it('creates the online order once and navigates to the provider without showing paid', async () => {
   const fetch = mountShop(url => url === '/api/orders' ? reply({ data: order, payment }, 201) : undefined)
   await startOnlineCheckout()
-  expect(wrapper.text()).toContain('Тестовая онлайн-оплата через YooKassa')
+  expect(wrapper.findAll('input[name=payment_method]')).toHaveLength(2)
+  expect(wrapper.text()).toContain('Без онлайн-оплаты')
+  expect(wrapper.text()).toContain('Онлайн-оплата через ЮKassa (тестовый режим)')
+  expect(wrapper.get('button[type=submit]').text()).toBe('Перейти к оплате')
   await wrapper.get('form').trigger('submit')
   await flushPromises()
   const posts = fetch.mock.calls.filter(([url]) => url === '/api/orders')
@@ -79,7 +85,8 @@ it('blocks checkout when online payment is unavailable', async () => {
   const fetch = mountShop(url => url === '/api/orders/checkout-options'
     ? reply({ online_payment_available: false })
     : undefined)
-  await startOnlineCheckout()
+  await startCheckout()
+  expect(wrapper.findAll('[name=payment_method]')).toHaveLength(0)
   expect(wrapper.text()).toContain('Онлайн-оплата временно недоступна')
   expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeDefined()
   await wrapper.get('form').trigger('submit')
@@ -87,15 +94,19 @@ it('blocks checkout when online payment is unavailable', async () => {
   expect(fetch.mock.calls.filter(([url]) => url === '/api/orders')).toHaveLength(0)
 })
 
-it('places an unpaid order only when manual checkout is explicitly available', async () => {
+it.each([false, true])('places an unpaid order when online availability is %s', async onlineAvailable => {
   const manual = { ...order, payment_method: 'manual', paid_at: null }
   const fetch = mountShop(url => {
-    if (url === '/api/orders/checkout-options') return reply({ online_payment_available: false, manual_checkout_available: true })
+    if (url === '/api/orders/checkout-options') return reply({ online_payment_available: onlineAvailable, manual_checkout_available: true })
     if (url === '/api/orders') return reply({ data: manual }, 201)
     if (url.startsWith('/api/orders?')) return reply({ data: [manual] })
   })
-  await startOnlineCheckout()
-  expect(wrapper.text()).toContain('Оформление без онлайн-оплаты')
+  await startCheckout()
+  const online = wrapper.find('[name=payment_method][value=online]')
+  expect(online.exists()).toBe(onlineAvailable)
+  if (onlineAvailable) await online.setValue(true)
+  await wrapper.get('[name=payment_method][value=manual]').setValue(true)
+  expect(wrapper.get('button[type=submit]').text()).toBe('Оформить заказ')
   await wrapper.get('form').trigger('submit')
   await flushPromises()
   expect(wrapper.get('h1').text()).toBe('Мои заказы')
@@ -115,25 +126,27 @@ it('does not accept a checkout response without a payment attempt', async () => 
   expect(sessionStorage.getItem('pizza.checkout.1')).not.toBeNull()
 })
 
-it.each([0, 503])('resumes the same checkout after failure %s, reload and an emptied cart', async status => {
+it.each([['online', 0], ['online', 503], ['manual', 0], ['manual', 503]])('resumes %s checkout after failure %s, reload and an emptied cart', async (method, status) => {
   const seen = new Map()
   const attempts = []
   const api = (url, options) => {
     if (url === '/api/cart' && attempts.length) return reply({ data: { ...cart, items: [] } })
+    if (url.startsWith('/api/orders?')) return reply({ data: [] })
     if (url !== '/api/orders') return
     const key = options.headers['Idempotency-Key']
     attempts.push([key, options.body, options.headers['X-Pizza-Checkout-Cart']])
     const existing = seen.get(key)
     if (existing) return reply(existing)
-    seen.set(key, { data: order, payment })
+    seen.set(key, { data: { ...order, payment_method: method }, ...(method === 'online' ? { payment } : {}) })
     return status ? reply({}, status) : Promise.reject(new Error('timeout'))
   }
 
   mountShop(api)
-  await startOnlineCheckout()
+  await startCheckout()
+  await wrapper.get(`[name=payment_method][value=${method}]`).setValue(true)
   await wrapper.get('form').trigger('submit')
   await flushPromises()
-  expect(wrapper.text()).toContain(status === 503 ? 'Онлайн-оплата временно недоступна' : 'Не удалось подтвердить')
+  expect(wrapper.text()).toContain(method === 'online' && status === 503 ? 'Онлайн-оплата временно недоступна' : 'Не удалось подтвердить')
   expect(redirectToPayment).not.toHaveBeenCalled()
   wrapper.unmount()
 
@@ -141,11 +154,16 @@ it.each([0, 503])('resumes the same checkout after failure %s, reload and an emp
   await flushPromises()
   await click('Вернуться к оформлению')
   expect(wrapper.get('[name=city]').element.value).toBe('Value')
+  expect(wrapper.text()).toContain(`Выбранный способ оплаты — ${method === 'online' ? 'онлайн-оплата через ЮKassa' : 'без онлайн-оплаты'}`)
   await click('Повторить отправку заказа')
   expect(attempts).toHaveLength(2)
   expect(attempts[0]).toEqual(attempts[1])
   expect(seen.size).toBe(1)
-  expect(redirectToPayment).toHaveBeenCalledWith(payment.confirmation_url)
+  if (method === 'online') expect(redirectToPayment).toHaveBeenCalledWith(payment.confirmation_url)
+  else {
+    expect(redirectToPayment).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Заказ №9 оформлен')
+  }
 })
 
 it('reads the current order status on return without an extra status button', async () => {
