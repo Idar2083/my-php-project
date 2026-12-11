@@ -7,13 +7,13 @@ namespace Tests\Feature\Profiling;
 use App\Modules\Auth\Domain\Enums\UserRole;
 use App\Modules\Auth\Domain\Models\User;
 use App\Modules\Catalog\Domain\Models\Product;
-use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Contracts\Auth\UserProvider;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Bootstrap\LoadConfiguration;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -230,7 +230,9 @@ final class TelescopeTest extends TestCase
 
     private function scheduledCommands(): string
     {
-        return implode("\n", array_column($this->app->make(Schedule::class)->events(), 'command'));
+        self::assertSame(0, Artisan::call('schedule:list', ['--json' => true]));
+
+        return Artisan::output();
     }
 
     private function useUserFixtures(): User

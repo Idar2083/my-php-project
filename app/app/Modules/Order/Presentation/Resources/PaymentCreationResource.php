@@ -8,12 +8,13 @@ use App\Modules\Auth\Domain\Models\User;
 use App\Modules\Order\Domain\Enums\PaymentStatus;
 use App\Modules\Order\Domain\Models\Payment;
 use App\Modules\Order\Domain\TestPaymentEnvironment;
+use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
 final class PaymentCreationResource extends JsonResource
 {
     /** @return array<string, mixed> */
-    public function toArray($request): array
+    public function toArray(Request $request): array
     {
         /** @var array{payment: Payment, error: ?string} $result */
         $result = $this->resource;
