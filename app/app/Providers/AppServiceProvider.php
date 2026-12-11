@@ -35,6 +35,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Session;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Telescope\TelescopeServiceProvider as PackageTelescopeServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -43,6 +44,14 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        if ($this->app->environment(['local', 'testing'])
+            && config('telescope.enabled') === true
+            && class_exists(PackageTelescopeServiceProvider::class)
+        ) {
+            $this->app->register(TelescopeServiceProvider::class);
+            $this->app->register(PackageTelescopeServiceProvider::class);
+        }
+
         $this->app->singleton(LaravelStartSession::class, static fn (Application $app): StartSession => new StartSession(
             $app->make(SessionManager::class),
             static fn (): CacheFactory => $app->make(CacheFactory::class),

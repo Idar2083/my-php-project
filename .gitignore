@@ -14,6 +14,10 @@ bootstrap/cache/*.php
 # Local agent tooling
 /.agents/
 /.codex/
+
+# Local Xdebug profiles, including exported snapshots.
+cachegrind.out.*
+
 # Generated CI reports and image archives
 /reports/
 

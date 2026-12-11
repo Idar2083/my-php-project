@@ -60,12 +60,14 @@ ARG HOST_GID=1000
 RUN install-php-extensions xdebug-3.5.3
 
 COPY docker/php/conf/xdebug.ini /usr/local/etc/php/conf.d/xdebug.ini
+COPY docker/php/conf/xdebug-profile.ini /usr/local/etc/php/profile.d/xdebug.ini
 
 # Fix permissions for local dev
 RUN groupmod -o -g "${HOST_GID}" www-data \
  && usermod -o -u "${HOST_UID}" -g "${HOST_GID}" www-data \
  && mkdir -p /tmp/composer \
- && chown -R www-data:www-data /tmp/composer
+ && chown -R www-data:www-data /tmp/composer \
+ && install -d -m 0750 -o www-data -g www-data /var/www/app/storage/profiles
 
 USER www-data
 
