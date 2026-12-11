@@ -300,7 +300,7 @@ test('release.sh rollback dispatch holds the lock and completes with native Dock
       let output;
       if(args[0]==='version')output=JSON.stringify({Os:'linux',Arch:'amd64'});
       else if(args[0]==='image')output=JSON.stringify([{Id:driver.image(args.at(-1)),RepoDigests:[args.at(-1)],Os:'linux',Architecture:'amd64'}]);
-      else if(args[0]==='inspect')output=JSON.stringify([driver.backup.inspect(args[1])]);
+      else if(args[0]==='inspect')output=JSON.stringify(driver.backup.inspectMany(args.slice(1)));
       else if(args[0]==='compose'&&args.includes('config'))output=JSON.stringify(driver.check());
       else if(args[0]==='run'&&args.includes('pg_restore')){driver.hit('toc');output='';}
       else output=driver.run(args);

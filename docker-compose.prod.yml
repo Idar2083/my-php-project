@@ -191,7 +191,7 @@ services:
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api}
     restart: unless-stopped
-    ports:
+    ports: !override
       - "${NGINX_PORT:?Set NGINX_PORT for production}:80"
     volumes: !reset []
     depends_on:
