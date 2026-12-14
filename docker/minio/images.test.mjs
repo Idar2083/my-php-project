@@ -101,15 +101,22 @@ test('MinIO application identity provisions idempotently and enforces scoped per
     MINIO_APP_USER: appUser,
     MINIO_APP_PASSWORD: appPassword,
     MINIO_BUCKET: bucket,
-    NGINX_PORT: '127.0.0.1:18080',
+    NGINX_PORT: '18080',
     POSTGRES_PORT: '15432', POSTGRES_DB: 'fixture', POSTGRES_USER: 'fixture', POSTGRES_PASSWORD: 'fixture-only',
     REDIS_PORT: '16379', REDIS_PASSWORD: 'fixture-only',
     RABBITMQ_PORT: '15672', RABBITMQ_MANAGEMENT_PORT: '25672', RABBITMQ_USER: 'fixture', RABBITMQ_PASSWORD: 'fixture-only',
     MINIO_PORT: '19000', MINIO_CONSOLE_PORT: '19001', JWT_SECRET: 'fixture-only', PRODUCTS_CACHE_TTL: '60',
   }
   const compose = run(['compose', '--env-file', '/dev/null', '-f', join(projectRoot, 'docker-compose.yml'), 'config', '--format', 'json'], composeEnvironment)
-  assert.equal(compose.status, 0, 'Compose could not render the MinIO initializer')
-  const init = JSON.parse(compose.stdout).services['minio-init']
+  const reason = /^invalid (?:IP address|hostPort|containerPort|port)(?: format)?:/mi.test(compose.stderr ?? '') ? 'invalid port mapping'
+    : compose.error?.code === 'ETIMEDOUT' ? 'Docker Compose timed out'
+    : compose.error?.code === 'ENOENT' ? 'Docker CLI unavailable'
+    : `Docker Compose exited with status ${compose.status}`
+  assert.equal(compose.status, 0, `Compose could not render the MinIO initializer (${reason})`)
+  const { nginx, 'minio-init': init } = JSON.parse(compose.stdout).services
+  assert.equal(nginx.ports.length, 1)
+  assert.equal(nginx.ports[0].host_ip, '127.0.0.1')
+  assert.equal(nginx.ports[0].published, '18080')
   const server = JSON.parse(checked('image', 'inspect', serverReference))[0]
   const clientImage = JSON.parse(checked('image', 'inspect', clientReference))[0]
   assert.equal(server.Config.Labels['org.opencontainers.image.revision'], '9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a')

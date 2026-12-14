@@ -165,6 +165,28 @@ try {
   compose('exec', '-T', 'nginx', 'sh', '-c', 'test ! -e /usr/share/nginx/html/src && ! command -v node')
   compose('exec', '-T', 'php', 'sh', '-c', 'test ! -e .env && test ! -e auth.json && test ! -e var && test ! -e database/database.sqlite')
   compose('exec', '-T', 'php', 'php', '-r', 'exit(extension_loaded("pcntl") && function_exists("pcntl_async_signals") ? 0 : 1);')
+  for (const appEnv of ['production', 'local']) {
+    // The entrypoint's cached configuration would otherwise mask the APP_ENV override.
+    compose('exec', '-T', '-e', `APP_ENV=${appEnv}`, '-e', 'TELESCOPE_ENABLED=true',
+      '-e', 'APP_CONFIG_CACHE=/tmp/telescope-smoke-config.php', 'php', 'php', '-r', `
+      require 'vendor/autoload.php';
+      if (\\Composer\\InstalledVersions::isInstalled('laravel/telescope') || class_exists(\\Laravel\\Telescope\\Telescope::class)) {
+        exit(1);
+      }
+      $app = require 'bootstrap/app.php';
+      $kernel = $app->make(\\Illuminate\\Contracts\\Console\\Kernel::class);
+      $kernel->bootstrap();
+      if (!$app->environment('${appEnv}') || config('telescope.enabled') !== true) {
+        exit(1);
+      }
+      foreach ($app['router']->getRoutes() as $route) {
+        if (str_contains($route->getActionName(), 'Telescope')) {
+          exit(1);
+        }
+      }
+      exit(array_key_exists('telescope:prune', $kernel->all()) ? 1 : 0);
+    `)
+  }
   // These migrations and fixtures can only reach this randomly named project's new PostgreSQL volume.
   compose('exec', '-T', 'php', 'php', 'artisan', 'migrate', '--force')
   const fixture = JSON.parse(capture('exec', '-T', 'php', 'php', '-r', `

@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Providers\TelescopeServiceProvider;
 use Illuminate\Support\Facades\Schedule;
 
 Schedule::command('reports:generate-daily')
@@ -13,3 +14,9 @@ Schedule::command('payments:sync')
     ->when(static fn (): bool => config('yookassa.mode') === 'test')
     ->onOneServer()
     ->withoutOverlapping(2);
+
+if (app()->providerIsLoaded(TelescopeServiceProvider::class)) {
+    Schedule::command('telescope:prune --hours=24')
+        ->everyMinute()
+        ->withoutOverlapping(5);
+}

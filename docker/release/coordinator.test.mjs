@@ -424,6 +424,8 @@ console.log(${JSON.stringify(JSON.stringify(config))});
   assert.deepEqual(calls.args.slice(-3), ['config', '--format', 'json'])
   fs.writeFileSync(join(directory, 'docker'), '#!/bin/sh\necho controlled-secret-canary >&2\nexit 42\n', { mode: 0o700 })
   assert.throws(() => driver.check(baseline, manifest, directory, '/unused/runtime'), { message: 'COMPOSE_RENDER_FAILED' })
+  fs.writeFileSync(join(directory, 'docker'), '#!/bin/sh\necho "invalid IP address: controlled-secret-canary" >&2\nexit 1\n', { mode: 0o700 })
+  assert.throws(() => driver.check(baseline, manifest, directory, '/unused/runtime'), { message: 'COMPOSE_INVALID_PORT_MAPPING' })
   fs.writeFileSync(join(directory, 'docker'), '#!/bin/sh\necho "required variable MINIO_APP_PASSWORD is missing a value: controlled-secret-canary" >&2\nexit 1\n', { mode: 0o700 })
   assert.throws(() => driver.check(baseline, manifest, directory, '/unused/runtime'), { message: 'MISSING_MINIO_APP_PASSWORD' })
 }))

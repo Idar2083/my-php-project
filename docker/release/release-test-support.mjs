@@ -16,6 +16,7 @@ export class FakeReleaseDriver extends FakeCoordinator {
       if (!item) throw new Error('container missing')
       return structuredClone(item)
     }
+    this.backup.inspectMany = ids => ids.map(id => this.backup.inspect(id))
   }
   write(value) {
     if (value.bootstrap) value.writers = Object.entries(value.containers).filter(([name]) =>

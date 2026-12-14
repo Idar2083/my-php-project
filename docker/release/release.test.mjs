@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { composeEnvironment, create, save, validate } from './manifest.mjs'
+import { composeFailureReason } from './state.mjs'
 
 // Public fixtures only. No local env files, Docker daemon or Registry are used.
 const source = {
@@ -225,7 +226,7 @@ test('release Compose removes builds/frontend and preserves production runtime c
     for (const value of ['', undefined]) assert.equal(compose(true, { [key]: value }).status, 1, key)
   }
   const privateAccess = compose(true, { NGINX_PORT: '127.0.0.1:8080', APP_URL: 'http://127.0.0.1:8080' })
-  assert.equal(privateAccess.status, 0)
+  assert.equal(privateAccess.status, 0, composeFailureReason(privateAccess))
   assert.equal(JSON.parse(privateAccess.stdout).services.nginx.ports.length, 1)
   assert.equal(JSON.parse(privateAccess.stdout).services.nginx.ports[0].host_ip, '127.0.0.1')
   assert.equal(compose(true, { APP_URL: '' }).status, 1)

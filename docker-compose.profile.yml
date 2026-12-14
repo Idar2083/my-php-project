@@ -1,0 +1,18 @@
+# Apply after docker-compose.yml for local profiling.
+services:
+  php:
+    environment:
+      PHP_INI_SCAN_DIR: ":/usr/local/etc/php/profile.d"
+      # A non-matching value prevents fallback to the legacy XDEBUG_PROFILE trigger.
+      XDEBUG_TRIGGER: disabled
+    volumes:
+      - php_profiles:/var/www/app/storage/profiles
+
+  nginx:
+    ports: !override
+      - host_ip: 127.0.0.1
+        target: 80
+        published: "${NGINX_PORT}"
+
+volumes:
+  php_profiles:

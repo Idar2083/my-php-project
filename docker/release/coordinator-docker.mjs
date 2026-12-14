@@ -9,7 +9,7 @@ export const writerOrder = ['nginx', 'report-scheduler', 'outbox-worker', 'repor
 
 export function atReleaseStage(stage, action) {
   try { return action() } catch (cause) {
-    const reason = /^(?:MISSING_MINIO_APP_USER|MISSING_MINIO_APP_PASSWORD|COMPOSE_RENDER_FAILED|WRITER_UNSAFE|DUPLICATE_WRITER|SOURCE_RELEASE_MISMATCH|RELEASE_IMAGE_NOT_AVAILABLE|INVALID_POSTGRES_SOURCE|INVALID_MINIO_SOURCE|UNKNOWN_PROJECT_SERVICE|MISSING_OR_DUPLICATE_SERVICE)$/.exec(cause?.message)
+    const reason = /^(?:MISSING_MINIO_APP_USER|MISSING_MINIO_APP_PASSWORD|COMPOSE_INVALID_PORT_MAPPING|COMPOSE_RENDER_TIMEOUT|COMPOSE_CLI_UNAVAILABLE|COMPOSE_RENDER_FAILED|WRITER_UNSAFE|DUPLICATE_WRITER|SOURCE_RELEASE_MISMATCH|RELEASE_IMAGE_NOT_AVAILABLE|INVALID_POSTGRES_SOURCE|INVALID_MINIO_SOURCE|UNKNOWN_PROJECT_SERVICE|MISSING_OR_DUPLICATE_SERVICE)$/.exec(cause?.message)
     throw new Error(`Production release failed [coordinator] stage=${stage}${reason && reason[0] === cause.message ? ' reason=' + reason[0] : ''}`, { cause })
   }
 }

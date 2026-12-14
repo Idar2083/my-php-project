@@ -6,13 +6,14 @@ namespace App\Modules\Order\Presentation\Resources;
 
 use App\Modules\Order\Domain\Enums\OrderStatus;
 use App\Modules\Order\Domain\Models\Order;
+use Illuminate\Http\Request;
 
 final class AdminOrderResource extends OrderResource
 {
     /**
      * @return array<string, mixed>
      */
-    public function toArray($request): array
+    public function toArray(Request $request): array
     {
         /** @var Order $order */
         $order = $this->resource;

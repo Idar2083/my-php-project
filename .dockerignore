@@ -25,6 +25,7 @@ frontend
 # Local runtime data and tooling must not enter backend images.
 app/storage/**
 !app/storage/**/.gitignore
+**/cachegrind.out.*
 app/database/*.sqlite
 app/.phpunit.cache
 app/.phpunit.result.cache

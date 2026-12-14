@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { DockerBackup } from './backup-docker.mjs'
 import { create } from './manifest.mjs'
 import { initialState } from './state.mjs'
 import { writerOrder } from './coordinator-docker.mjs'
@@ -407,7 +408,10 @@ function runCli(directory, command = 'continue') {
       let output;
       if(args[0]==='version')output=JSON.stringify({Os:'linux',Arch:'amd64'});
       else if(args[0]==='image')output=JSON.stringify([{Id:driver.image(args.at(-1)),RepoDigests:[args.at(-1)],Os:'linux',Architecture:'amd64'}]);
-      else if(args[0]==='inspect')output=JSON.stringify([driver.backup.inspect(args[1])]);
+      else if(args[0]==='inspect'){
+        if(args.length>2)driver.hit('inspect-batch');
+        output=JSON.stringify(driver.backup.inspectMany(args.slice(1)));
+      }
       else if(args[0]==='compose'&&args.includes('config'))output=JSON.stringify(driver.check());
       else if(args[0]==='run'&&args.includes('pg_restore')){driver.hit('toc');output='';}
       else output=driver.run(args);
@@ -429,8 +433,25 @@ test('release.sh continue executes the CLI to release_succeeded with fake Docker
   assert.equal(result.status, 0, JSON.stringify({ error: result.error?.message, stderr: result.stderr, phase: state(directory).operation?.phase, lastCalls: read(directory).calls.slice(-8) }))
   assert.equal(JSON.parse(result.stdout).event, 'release_succeeded')
   assert.equal(state(directory).operation, null)
+  assert.ok(read(directory).calls.includes('inspect-batch'))
   assert.equal(result.stdout.includes('public-fixture'), false)
 }))
+
+test('batched release inspection requires exactly the requested container identities', () => {
+  const ids = ['a'.repeat(64), 'b'.repeat(64)]
+  const backup = new DockerBackup({})
+  let response = [{ Id: ids[1] }, { Id: ids[0] }]
+  backup.run = args => {
+    assert.deepEqual(args, ['inspect', ...ids])
+    return JSON.stringify(response)
+  }
+  assert.deepEqual(backup.inspectMany([]), [])
+  assert.deepEqual(backup.inspectMany(ids), response)
+  for (response of [[{ Id: ids[0] }], [{ Id: ids[0] }, { Id: ids[0] }], [{ Id: ids[0] }, { Id: 'c'.repeat(64) }]]) {
+    assert.throws(() => backup.inspectMany(ids), { message: 'RELEASE_INVENTORY_MISMATCH' })
+  }
+  assert.throws(() => backup.inspectMany([ids[0], ids[0]]), { message: 'RELEASE_INVENTORY_MISMATCH' })
+})
 
 for (const [command, setup] of [['continue', fixture], ['repair-scheduler-healthcheck', schedulerRepairFixture]]) {
   test(`release.sh ${command} reports a fixed post-commit diagnostic without Docker output`, () => setup(directory => {

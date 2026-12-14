@@ -920,6 +920,158 @@ make rector-dr
 php artisan test
 ```
 
+## Laravel Telescope (этап 14.2)
+
+Telescope помогает сопоставить HTTP-запрос каталога с его SQL, кешем и
+исключениями. Пакет входит в dev-зависимости Composer и по умолчанию выключен.
+Для локального запуска после [Setup](#setup) выполните `make composer-install` и
+примените миграцию пакета к локальному PostgreSQL.
+
+```bash
+docker compose --env-file .env --env-file .env.local exec -T php \
+  php artisan migrate --path=vendor/laravel/telescope/database/migrations
+```
+
+Установите `TELESCOPE_ENABLED=true` в `app/.env`. Dev Compose задаёт
+`APP_ENV=local`. В тестах разрешено `APP_ENV=testing`. Если ранее кешировали
+конфигурацию или маршруты, очистите соответствующий кеш.
+
+```bash
+docker compose --env-file .env --env-file .env.local exec -T php php artisan config:clear
+docker compose --env-file .env --env-file .env.local exec -T php php artisan route:clear
+```
+
+Войдите в Vue SPA под существующим администратором и откройте
+`http://localhost:<NGINX_PORT>/telescope` в том же браузере. Имя хоста у SPA и
+панели должно совпадать. Панель и её API требуют сессию администратора, а API
+проверяет CSRF для меняющих состояние HTTP-методов. Bearer JWT сам по себе
+доступа не даёт. Production-образ собирается с `composer install --no-dev`,
+поэтому Telescope в нём отсутствует даже при `APP_ENV=local`.
+
+Запись ограничена `GET /api/products`. Telescope сохраняет путь, статус,
+длительность и пиковую память запроса, шаблоны и время SQL, класс и место
+исключения, операции с ключами кеша каталога. До записи фильтр удаляет
+query-параметры, заголовки, cookies, тела запросов и ответов, сессию и данные
+пользователя, SQL bindings, сообщение и контекст исключения, значения кеша.
+Связанные события сохраняются только вместе с записью запроса.
+
+Laravel scheduler проверяет наличие записей старше 24 часов каждую минуту при
+включённом Telescope. В стандартном dev Compose scheduler отдельно не запускается.
+Для автоматической очистки держите `schedule:work` запущенным, пока
+Telescope включён. Команда также запускает остальные задачи локального
+расписания. Для разовой очистки используйте вторую команду.
+
+```bash
+docker compose --env-file .env --env-file .env.local exec -T php php artisan schedule:work
+docker compose --env-file .env --env-file .env.local exec -T php \
+  php artisan telescope:prune --hours=24
+```
+
+Чтобы отключить сбор и закрыть панель, верните `TELESCOPE_ENABLED=false`.
+Если использовали кеш Laravel, очистите его командами выше. Отключение
+останавливает сбор и очистку, а уже записанные события остаются в БД. Чтобы
+удалить все локальные записи Telescope, выполните `php artisan telescope:clear`
+в PHP-контейнере перед отключением.
+
+## Xdebug Profiler (этап 14.3)
+
+Обычный dev-запуск через `make up` после Setup включает пошаговую отладку
+PhpStorm через `host.docker.internal:9003`. Docker Desktop обычно предоставляет
+имя `host.docker.internal` автоматически. Если на Linux с Docker Engine это имя
+не разрешается из контейнера `php`, добавьте в локальный Compose override для
+сервиса `php` запись `host.docker.internal:host-gateway` в `extra_hosts`.
+[Документация Docker](https://docs.docker.com/reference/cli/docker/container/run/#add-host).
+
+Профильный запуск переключает PHP-FPM и CLI в режим Xdebug Profiler. В обычном
+и профильном dev-режимах Nginx публикует порт на `127.0.0.1`. Используйте
+Docker Compose 2.24.4 или новее и добавляйте профильный файл только к базовой
+dev-конфигурации.
+
+```bash
+docker compose --env-file .env --env-file .env.local \
+  -f docker-compose.yml -f docker-compose.profile.yml up -d --build php nginx
+```
+
+Передавайте `XDEBUG_TRIGGER=profile` только нужному запросу или процессу.
+Без этого значения профиль не создаётся. Профильный контейнер задаёт
+`XDEBUG_TRIGGER=disabled` по умолчанию, чтобы отключить fallback на
+`XDEBUG_PROFILE`. Для HTTP используйте значение `NGINX_PORT` из конфигурации вместо
+`8080` в примере. Заголовок `X-Xdebug-Profile-Filename` показывает путь к файлу.
+
+```bash
+curl --fail --silent --show-error --dump-header - \
+  --cookie 'XDEBUG_TRIGGER=profile' 'http://127.0.0.1:8080/api/products?page=1'
+
+docker compose --env-file .env --env-file .env.local \
+  -f docker-compose.yml -f docker-compose.profile.yml exec -T \
+  -e XDEBUG_TRIGGER=profile php php artisan route:list --path=api/products
+```
+
+Профили `cachegrind.out.<pid>.<случайный_суффикс>` находятся в именованном томе
+`php_profiles` по пути `/var/www/app/storage/profiles`. Они сохраняются при
+перезапуске и пересоздании контейнера. Для экспорта укажите точное имя с учётом
+возможного суффикса `.gz`.
+
+```bash
+docker compose --env-file .env --env-file .env.local \
+  -f docker-compose.yml -f docker-compose.profile.yml \
+  exec -T php ls -1 /var/www/app/storage/profiles
+
+docker compose --env-file .env --env-file .env.local \
+  -f docker-compose.yml -f docker-compose.profile.yml \
+  cp php:/var/www/app/storage/profiles/ИМЯ_ФАЙЛА /tmp/
+```
+
+Распакуйте `.gz`, если это требуется просмотрщику. В PhpStorm откройте файл
+через **Tools → Analyze Xdebug Profiler Snapshot**. Также подходят KCachegrind
+и QCachegrind. Смотрите число вызовов, self time (время самой функции) и
+inclusive time (время функции вместе с её вызовами).
+[Документация Xdebug](https://xdebug.org/docs/profiler) ·
+[Документация PhpStorm](https://www.jetbrains.com/help/phpstorm/profiling-with-xdebug.html).
+
+Если после создания тома изменились `HOST_UID` или `HOST_GID`, пересоберите
+PHP-образ и обновите владельца только каталога профилей.
+
+```bash
+docker compose --env-file .env --env-file .env.local \
+  -f docker-compose.yml -f docker-compose.profile.yml exec -T --user root php \
+  chown www-data:www-data /var/www/app/storage/profiles
+```
+
+Чтобы вернуться к пошаговой отладке, примените базовый dev Compose. Именованный
+том с профилями сохранится. Если задавали cookie-триггер в браузере вручную,
+удалите его. Для обычных замеров времени выполняйте запросы без триггера и
+с выключенным Telescope.
+
+```bash
+docker compose --env-file .env --env-file .env.local \
+  -f docker-compose.yml up -d php nginx
+```
+
+## Практическое профилирование каталога (этап 14.4)
+
+В изолированном локальном стеке с PHP 8.4.28, Xdebug 3.5.3, PostgreSQL 15 и Redis 7
+измерялся `GET /api/products?page=1` на 500 товарах из `ProductFactory`, по 30 на
+странице. Для воспроизведения на тестовом стенде перед каждым miss удаляйте
+только текущий ключ первой страницы `products.attributes.v<версия>.page.1`
+из кеша Laravel. Для hit сначала заполните кеш запросом к той же странице.
+На каждую серию пришлось 5 прогревочных запросов и 50 измерений полного HTTP
+времени без Telescope и без триггера Xdebug. Cachegrind и Telescope снимались
+отдельно, при тех же состояниях кеша.
+
+| Состояние кеша | SQL до и после | До, медиана / p95 | Пробная правка, медиана / p95 |
+|---|---:|---:|---:|
+| Miss | 2 | 32.05 / 44.95 мс | 32.31 / 46.67 мс |
+| Hit | 0 | 25.45 / 45.33 мс | 19.89 / 34.35 мс |
+
+На miss сервис повторно гидратировал модели, уже полученные из пагинатора.
+Пробная правка сократила число
+вызовов `Model::newFromBuilder` с 60 до 30 и снизила inclusive time
+`ProductService::paginate` в Cachegrind с 76.96 до 58.53 мс. Медиана обычных
+miss-запросов не улучшилась. Разброс замеров hit при неизменном пути выполнения
+показывает шум среды. Правку отменили, поскольку измерения не подтвердили
+ускорение HTTP-сценария.
+
 ## Frontend (этап 12.1)
 
 Минимальный Vue 3 + Vite SPA находится в `frontend/`. Он получает товары из

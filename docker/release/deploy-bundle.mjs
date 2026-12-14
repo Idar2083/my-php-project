@@ -70,7 +70,7 @@ export function imageFailureDiagnostic(line, registry, images) {
 }
 
 export function releaseFailureDiagnostic(line) {
-  const match = /^Production release failed \[coordinator\] stage=(?:compose-check(?: reason=(?:MISSING_MINIO_APP_USER|MISSING_MINIO_APP_PASSWORD|COMPOSE_RENDER_FAILED))?|source-inventory(?: reason=(?:WRITER_UNSAFE|DUPLICATE_WRITER|SOURCE_RELEASE_MISMATCH|RELEASE_IMAGE_NOT_AVAILABLE|INVALID_POSTGRES_SOURCE|INVALID_MINIO_SOURCE|UNKNOWN_PROJECT_SERVICE|MISSING_OR_DUPLICATE_SERVICE))?|prepared-persist|post-commit-finalization)$/.exec(line)
+  const match = /^Production release failed \[coordinator\] stage=(?:compose-check(?: reason=(?:MISSING_MINIO_APP_USER|MISSING_MINIO_APP_PASSWORD|COMPOSE_INVALID_PORT_MAPPING|COMPOSE_RENDER_TIMEOUT|COMPOSE_CLI_UNAVAILABLE|COMPOSE_RENDER_FAILED))?|source-inventory(?: reason=(?:WRITER_UNSAFE|DUPLICATE_WRITER|SOURCE_RELEASE_MISMATCH|RELEASE_IMAGE_NOT_AVAILABLE|INVALID_POSTGRES_SOURCE|INVALID_MINIO_SOURCE|UNKNOWN_PROJECT_SERVICE|MISSING_OR_DUPLICATE_SERVICE))?|prepared-persist|post-commit-finalization)$/.exec(line)
   return match && match[0] === line ? match[0] : undefined
 }
 

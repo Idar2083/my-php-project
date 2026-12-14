@@ -84,10 +84,10 @@ export class ReleaseRuntime {
     this.driver.backup.run(['rm', stopped.Id], { discardOutput: true })
   }
   inventory() {
-    const ids = this.driver.backup.run(['ps', '-aq', '--filter', `label=com.docker.compose.project=${this.plan.project}`]).split(/\s+/).filter(Boolean)
+    const ids = this.driver.backup.run(['ps', '-aq', '--no-trunc', '--filter', `label=com.docker.compose.project=${this.plan.project}`]).split(/\s+/).filter(Boolean)
     const services = {}
-    for (const id of ids) {
-      const item = this.driver.backup.inspect(id), labels = item.Config.Labels
+    for (const item of this.driver.backup.inspectMany(ids)) {
+      const labels = item.Config.Labels
       const name = labels['com.docker.compose.service']
       ensure(labels['com.docker.compose.project'] === this.plan.project &&
         [...applicationServices, ...infrastructureServices, 'minio-init', migrationService].includes(name) && !services[name], 'RELEASE_TOPOLOGY_CHANGED')

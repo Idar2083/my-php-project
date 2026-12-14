@@ -44,6 +44,14 @@ export class DockerBackup {
     } finally { if (stdin !== null) fs.closeSync(stdin); if (stdout !== null) fs.closeSync(stdout) }
   }
   inspect(id) { return JSON.parse(this.run(['inspect', id]))[0] }
+  inspectMany(ids) {
+    if (!ids.length) return []
+    const expected = new Set(ids)
+    ensure(expected.size === ids.length && ids.every(id => /^[a-f0-9]{64}$/.test(id)), 'RELEASE_INVENTORY_MISMATCH')
+    const items = JSON.parse(this.run(['inspect', ...ids]))
+    ensure(Array.isArray(items) && items.length === ids.length && items.every(item => expected.delete(item?.Id)), 'RELEASE_INVENTORY_MISMATCH')
+    return items
+  }
   inventory(stopped = false) {
     const c = this.config
     const ids = this.run(['ps', '-aq', '--filter', `label=com.docker.compose.project=${c.project}`]).split(/\s+/).filter(Boolean)
