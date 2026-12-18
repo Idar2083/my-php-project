@@ -9,7 +9,7 @@ use OpenApi\Attributes as OA;
 #[OA\Get(
     path: '/api/products',
     operationId: 'listProducts',
-    description: 'Public catalog ordered by ID, with 30 products per page. Pages beyond the last return an empty collection.',
+    description: 'Returns 30 products per page. Default ordering is by relevance for search and by ID when the search query is empty. The total counts all matches. Up to 333 pages are accessible.',
     summary: 'List products',
     security: [],
     tags: ['Catalog'],
@@ -19,9 +19,12 @@ use OpenApi\Attributes as OA;
             description: 'Page number. Defaults to 1.',
             in: 'query',
             required: false,
-            schema: new OA\Schema(type: 'integer', default: 1, maximum: 1_000_000, minimum: 1),
+            schema: new OA\Schema(type: 'integer', default: 1, maximum: 333, minimum: 1),
             example: 1,
         ),
+        new OA\Parameter(name: 'q', description: 'Search name and description using up to eight whitespace-separated terms. An empty query lists the SQL catalog.', in: 'query', schema: new OA\Schema(type: 'string', maxLength: 100, minLength: 2)),
+        new OA\Parameter(name: 'category', in: 'query', schema: new OA\Schema(type: 'string', enum: ['pizza', 'drink', 'snack', 'dessert'])),
+        new OA\Parameter(name: 'sort', in: 'query', schema: new OA\Schema(type: 'string', enum: ['default', 'price-asc', 'price-desc'])),
     ],
     responses: [
         new OA\Response(
@@ -99,7 +102,8 @@ use OpenApi\Attributes as OA;
                 ],
             ),
         ),
-        new OA\Response(response: 422, description: 'Invalid page number.'),
+        new OA\Response(response: 422, description: 'Invalid search or pagination parameters.'),
+        new OA\Response(response: 503, description: 'Product search temporarily unavailable.'),
     ],
 )]
 #[OA\Get(

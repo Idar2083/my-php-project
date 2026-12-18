@@ -48,6 +48,19 @@ class ProductCacheTest extends TestCase
         $this->getJson('/api/products')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $product->id);
     }
 
+    public function test_catalog_filters_and_orders_before_pagination(): void
+    {
+        Product::factory()->count(30)->create(['category' => 'pizza', 'price' => 10]);
+        $expensive = Product::factory()->create(['category' => 'pizza', 'price' => 20]);
+        Product::factory()->create(['category' => 'drink', 'price' => 30]);
+
+        $this->getJson('/api/products?category=pizza&sort=price-desc')
+            ->assertOk()->assertJsonPath('data.0.id', $expensive->id)
+            ->assertJsonPath('meta.total', 31)->assertJsonPath('meta.last_page', 2);
+        $this->getJson('/api/products?category=pizza&sort=price-asc&page=2')
+            ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $expensive->id);
+    }
+
     public function test_products_are_cached(): void
     {
         Cache::flush();

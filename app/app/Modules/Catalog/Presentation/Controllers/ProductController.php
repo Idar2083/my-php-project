@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Modules\Catalog\Presentation\Controllers;
 
 use App\Http\Controllers\Controller;
+use App\Modules\Catalog\Application\Contracts\ProductSearch;
 use App\Modules\Catalog\Application\Services\ProductService;
 use App\Modules\Catalog\Domain\Models\Product;
 use App\Modules\Catalog\Infrastructure\Storage\ProductImageStorage;
@@ -28,13 +29,21 @@ class ProductController extends Controller
 
     public function index(Request $request): AnonymousResourceCollection
     {
-        $request->validate(['page' => ['sometimes', 'integer', 'min:1', 'max:1000000']]);
+        $request->validate([
+            'q' => ['nullable', 'string', 'between:2,100', 'regex:/^\s*(?:\S+\s+){0,7}\S+\s*$/uD'],
+            'page' => ['sometimes', 'integer', 'between:1,333'],
+            'category' => ['sometimes', 'string', 'in:pizza,drink,snack,dessert'],
+            'sort' => ['sometimes', 'string', 'in:default,price-asc,price-desc'],
+        ]);
 
-        return ProductResource::collection(
-            $this->productService->paginate(
-                page: $request->integer('page', 1),
-            ),
-        );
+        $query = (string) $request->string('q')->trim();
+        $page = $request->integer('page', 1);
+        $category = (string) $request->string('category');
+        $sort = (string) $request->string('sort', 'default');
+
+        return ProductResource::collection($query === ''
+            ? $this->productService->paginate(page: $page, category: $category, sort: $sort)
+            : app(ProductSearch::class)->search($query, $category, $sort, $page));
     }
 
     public function store(StoreProductRequest $request): Response
