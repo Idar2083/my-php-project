@@ -1,11 +1,11 @@
 import { isDeepStrictEqual } from 'node:util'
 import { DockerBackup } from './backup-docker.mjs'
-import { checkCompose } from './state.mjs'
-import { ensure } from './backup-format.mjs'
+import { checkCompose, checkReleaseSource } from './state.mjs'
+import { stoppedWriter, ensure } from './backup-format.mjs'
 import { validate as validateManifest } from './manifest.mjs'
 
 // Ingress first; MinIO last, after all of its application writers have exited.
-export const writerOrder = ['nginx', 'report-scheduler', 'outbox-worker', 'report-worker', 'php', 'minio-init', 'minio']
+export const writerOrder = ['nginx', 'catalog-worker', 'report-scheduler', 'outbox-worker', 'report-worker', 'php', 'minio-init', 'minio']
 
 export function atReleaseStage(stage, action) {
   try { return action() } catch (cause) {
@@ -62,17 +62,23 @@ export class DockerCoordinator {
     ensure(/^[a-f0-9]{64}$/.test(container.Id) && /^sha256:[a-f0-9]{64}$/.test(container.Image))
     ensure(typeof container.State.StartedAt === 'string' && container.State.StartedAt.length > 0)
     ensure(!container.State.Paused && !container.State.Restarting && !container.State.Dead && !container.State.OOMKilled, 'WRITER_UNSAFE')
-    ensure(container.State.Running || (['exited', 'created'].includes(container.State.Status) && container.State.ExitCode === 0), 'WRITER_UNSAFE')
+    ensure(container.State.Running || (['exited', 'created'].includes(container.State.Status) && stoppedWriter(container)), 'WRITER_UNSAFE')
     return { id: container.Id, service: labels['com.docker.compose.service'], image: container.Image, started_at: container.State.StartedAt }
   }
-  snapshot(state) {
+  snapshot(state, configuration) {
     const inventory = this.backup.inventory(false)
-    const writers = inventory.map(([id]) => this.writer(this.backup.inspect(id), state.project))
+    const items = inventory.map(([id]) => this.backup.inspect(id))
+    if (configuration) {
+      const services = Object.fromEntries(items.map(item => [item.Config.Labels['com.docker.compose.service'], item]))
+      services.postgres = this.backup.inspect(this.backup.config.postgres_container)
+      checkReleaseSource(configuration, services, state, state.operation.manifest)
+    }
+    const writers = items.map(item => this.writer(item, state.project))
     ensure(new Set(writers.map(item => item.service)).size === writers.length, 'DUPLICATE_WRITER')
     if (state.current) {
       const images = { php: this.image(state.current.images.php), nginx: this.image(state.current.images.nginx) }
       for (const writer of writers) {
-        if (['php', 'report-worker', 'outbox-worker', 'report-scheduler'].includes(writer.service)) ensure(writer.image === images.php, 'SOURCE_RELEASE_MISMATCH')
+        if (['php', 'catalog-worker', 'report-worker', 'outbox-worker', 'report-scheduler'].includes(writer.service)) ensure(writer.image === images.php, 'SOURCE_RELEASE_MISMATCH')
         if (writer.service === 'nginx') ensure(writer.image === images.nginx, 'SOURCE_RELEASE_MISMATCH')
       }
     }

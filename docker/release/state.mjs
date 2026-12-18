@@ -30,7 +30,7 @@ export function validateState(state) {
   fields(state, ['schema_version', 'project', 'revision', 'current', 'previous', 'operation', ...(Object.hasOwn(state, 'data') ? ['data'] : [])])
   if (Object.hasOwn(state, 'data')) {
     requireCondition(state.current !== null)
-    fields(state.data, ['postgres', 'minio'])
+    fields(state.data, ['postgres', 'minio', ...(Object.hasOwn(state.data, 'elasticsearch') ? ['elasticsearch'] : [])])
     for (const volume of Object.values(state.data)) requireCondition(typeof volume === 'string' && /^[a-z0-9][a-z0-9_-]{1,200}$/.test(volume))
   }
   requireCondition(state.schema_version === 1 && typeof state.project === 'string' &&
@@ -39,7 +39,9 @@ export function validateState(state) {
   for (const manifest of [state.current, state.previous]) if (manifest !== null) validateManifest(manifest)
   requireCondition(state.previous === null || state.current !== null)
   if (state.operation !== null) {
-    fields(state.operation, ['manifest', 'phase'])
+    const bound = Object.hasOwn(state.operation, 'configuration_sha256')
+    fields(state.operation, ['manifest', 'phase', ...(bound ? ['configuration_sha256'] : [])])
+    if (bound) requireCondition(typeof state.operation.configuration_sha256 === 'string' && /^[a-f0-9]{64}$/.test(state.operation.configuration_sha256))
     validateManifest(state.operation.manifest)
     requireCondition([...phases.slice(0, -1), 'rolling_back', 'recovery_required'].includes(state.operation.phase))
   }
@@ -65,13 +67,14 @@ export function checkCandidate(state, manifest) {
   if (state.operation) requireCondition(identity(state.operation.manifest) === id)
 }
 
-export function begin(state, manifest) {
+export function begin(state, manifest, configurationHash) {
   checkCandidate(state, manifest)
   if (state.operation || (state.current && identity(state.current) === identity(manifest))) return structuredClone(state)
   // A normal release cannot silently select a previous manifest; recovery is explicit.
   requireCondition(!state.previous || identity(state.previous) !== identity(manifest))
   return validateState({ ...structuredClone(state), revision: state.revision + 1,
-    operation: { manifest: structuredClone(manifest), phase: 'prepared' } })
+    operation: { manifest: structuredClone(manifest), phase: 'prepared',
+      ...(configurationHash === undefined ? {} : { configuration_sha256: configurationHash }) } })
 }
 
 export function advance(state, manifest, phase) {
@@ -317,7 +320,7 @@ function persistState(directory, expected, next, evidence, preparedCancellationC
       allowed = advance(expected, expected.operation.manifest, phases[phases.indexOf(expected.operation.phase) + 1])
     } else if (next.operation) {
       assertNoRecovery(directory, next.operation.manifest)
-      allowed = begin(expected, next.operation.manifest)
+      allowed = begin(expected, next.operation.manifest, evidence.configuration_sha256)
     } else allowed = expected
     if (recovering) {
       requireCondition(evidence.recovery)
@@ -388,6 +391,140 @@ export function composeFailureReason(result) {
   return 'COMPOSE_RENDER_FAILED'
 }
 
+// The companion is private release input. Only its digest (as part of the
+// rendered configuration) belongs in operation receipts. Never pass it to Compose.
+export const credentialLabel = 'pizza.postgres-credentials'
+const modes = ['legacy', 'prepared', 'split']
+
+export function readCredentialContract(runtime, manifest) {
+  const path = runtime + '.' + identity(manifest) + '.postgres.json'
+  const stat = fs.lstatSync(path, { throwIfNoEntry: false })
+  if (!stat) return undefined
+  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    const file = fs.fstatSync(fd)
+    requireCondition(file.isFile() && file.uid === process.getuid() && (file.mode & 0o777) === 0o600 && file.size <= 16384)
+    return JSON.parse(fs.readFileSync(fd, 'utf8'))
+  } catch {
+    throw new Error('INVALID_POSTGRES_CREDENTIAL_CONTRACT')
+  } finally { fs.closeSync(fd) }
+}
+
+function password(value) {
+  requireCondition(typeof value === 'string' && value.length > 0 && !/[\r\n\0]/.test(value))
+  return value
+}
+
+export function renderedEnvironment(service) {
+  return Object.fromEntries(Object.entries(service.environment || {}).map(([key, value]) => [key, typeof value === 'string' ? value.replaceAll('$$', '$') : value]))
+}
+
+export function containerEnvironment(item) {
+  const env = Object.create(null)
+  for (const entry of item.Config.Env) {
+    const separator = entry.indexOf('=')
+    const key = entry.slice(0, separator)
+    requireCondition(separator > 0 && !Object.hasOwn(env, key))
+    env[key] = entry.slice(separator + 1)
+  }
+  return env
+}
+
+// The ordinary DB_PASSWORD slot is checked against the expected role separately.
+export function checkApplicationCredentials(env, passwords = []) {
+  const forbidden = /^(?:POSTGRES_|PG(?:USER|PASSWORD|PASSFILE|SERVICE|SERVICEFILE|OPTIONS|HOST|HOSTADDR|DATABASE|PORT)$|DB_URL$|DATABASE_URL$)|(?:^|_)(?:MIGRATOR|MIGRATION|CATALOG_WORKER|DB_ADMIN|DB_RUNTIME|RUNTIME_DB|ADMIN_DB)_/
+  for (const [key, value] of Object.entries(env)) {
+    requireCondition(!forbidden.test(key) && (key === 'DB_PASSWORD' || !passwords.includes(value)))
+  }
+}
+
+export function credentialPasswords(config) {
+  const contract = config?.postgresCredentials
+  if (!contract || contract.target.mode === 'legacy') return []
+  return [renderedEnvironment(config.services.postgres).POSTGRES_PASSWORD, contract.source.runtime_password,
+    contract.target.runtime_password, contract.target.migrator_password, contract.target.catalog_worker_password].filter(value => value !== undefined)
+}
+
+function databaseIdentity(env, pg, mode, runtimePassword, passwords) {
+  checkApplicationCredentials(env, passwords)
+  requireCondition(env.DB_CONNECTION === 'pgsql' && env.DB_HOST === 'postgres' && String(env.DB_PORT) === '5432' &&
+    env.DB_DATABASE === pg.POSTGRES_DB && env.DB_USERNAME === (mode === 'split' ? 'pizza_runtime' : pg.POSTGRES_USER) &&
+    env.DB_PASSWORD === (mode === 'split' ? runtimePassword : pg.POSTGRES_PASSWORD))
+}
+
+export function checkCredentialContract(contract, pg) {
+  requireCondition(password(pg.POSTGRES_DB) && password(pg.POSTGRES_USER) && password(pg.POSTGRES_PASSWORD))
+  let mode = 'legacy'
+  if (contract !== undefined) {
+    fields(contract, ['version', 'source', 'target'])
+    requireCondition(contract.version === 1)
+    const { source, target } = contract
+    const from = modes.indexOf(source?.mode), to = modes.indexOf(target?.mode)
+    requireCondition(from >= 0 && to >= from && to <= from + 1)
+    fields(source, from === 2 ? ['mode', 'runtime_password'] : ['mode'])
+    if (from === 2) password(source.runtime_password)
+    fields(target, to === 0 ? ['mode'] : ['mode', 'runtime_password', 'migrator_password', 'catalog_worker_password'])
+    mode = target.mode
+    if (mode !== 'legacy') {
+      requireCondition(!['pizza_runtime', 'pizza_migrator', 'pizza_catalog_worker'].includes(pg.POSTGRES_USER))
+      const privatePasswords = [target.runtime_password, target.migrator_password, target.catalog_worker_password].map(password)
+      requireCondition(new Set([pg.POSTGRES_PASSWORD, ...privatePasswords]).size === 4)
+      if (from === 2) requireCondition(![pg.POSTGRES_PASSWORD, target.migrator_password, target.catalog_worker_password].includes(source.runtime_password))
+    }
+  }
+  return mode
+}
+
+export function checkCredentialTarget(config) {
+  const pg = renderedEnvironment(config.services.postgres)
+  const contract = config.postgresCredentials
+  const mode = checkCredentialContract(contract, pg)
+  const passwords = credentialPasswords(config)
+  for (const name of phpServices) {
+    const service = config.services[name]
+    const env = renderedEnvironment(service)
+    databaseIdentity(env, pg, mode, contract?.target.runtime_password, passwords)
+    requireCondition(!Object.hasOwn(service.labels || {}, credentialLabel))
+  }
+}
+
+export function checkCredentialSource(config, inventory, profile = config.postgresCredentials?.source) {
+  const pg = containerEnvironment(inventory.postgres)
+  const targetPg = renderedEnvironment(config.services.postgres)
+  for (const key of ['POSTGRES_DB', 'POSTGRES_USER', 'POSTGRES_PASSWORD']) requireCondition(pg[key] === targetPg[key])
+  const mode = profile?.mode ?? 'legacy'
+  const passwords = credentialPasswords(config)
+  for (const name of phpServices) {
+    const item = inventory[name]
+    requireCondition((item.Config.Labels[credentialLabel] ?? 'legacy') === mode)
+    databaseIdentity(containerEnvironment(item), pg, mode, profile?.runtime_password, passwords)
+  }
+}
+
+export function checkReleaseSource(config, inventory, state, manifest) {
+  // On first bootstrap the stopped placeholders were built from the candidate.
+  const placeholders = !state.current && phpServices.every(name => {
+    const item = inventory[name]
+    return item?.State.Status === 'created' && !item.State.Running &&
+      item.Config.Labels['pizza.release-bootstrap'] === identity(manifest)
+  })
+  checkCredentialSource(config, inventory, placeholders ? config.postgresCredentials?.target : config.postgresCredentials?.source)
+}
+
+export function credentialModel(config) {
+  checkCredentialTarget(config)
+  const model = structuredClone(config)
+  delete model.postgresCredentials
+  const mode = config.postgresCredentials?.target.mode
+  if (mode && mode !== 'legacy') {
+    for (const name of phpServices) {
+      const service = model.services[name]
+      service.labels = { ...service.labels, [credentialLabel]: mode }
+    }
+  }
+  return model
+}
+
 export function checkCompose(state, manifest, bundle, runtime, environment = process.env) {
   const result = spawnSync('docker', [
     'compose', '--project-name', state.project, '--project-directory', bundle,
@@ -400,12 +537,13 @@ export function checkCompose(state, manifest, bundle, runtime, environment = pro
   const config = JSON.parse(result.stdout)
   // A data recovery promotes fresh volumes atomically with state completion.
   // All future releases must use those volumes, never the damaged originals.
-  if (state.data) for (const [name, destination] of [['postgres', '/var/lib/postgresql/data'], ['minio', '/data']]) {
+  if (state.data) for (const [name, destination] of [['postgres', '/var/lib/postgresql/data'], ['minio', '/data'], ...(state.data.elasticsearch ? [['elasticsearch', '/usr/share/elasticsearch/data']] : [])]) {
     const mounts = config.services[name]?.volumes?.filter(volume => volume.type === 'volume' && volume.target === destination)
     requireCondition(mounts?.length === 1 && config.volumes?.[mounts[0].source])
     config.volumes[mounts[0].source].name = state.data[name]
   }
-  requireCondition(config.name === state.project && !config.services.frontend)
+  const allowed = [...phpServices, 'nginx', 'postgres', 'redis', 'rabbitmq', 'minio', 'minio-init', 'elasticsearch']
+  requireCondition(config.name === state.project && Object.keys(config.services).every(name => allowed.includes(name)))
   for (const service of Object.values(config.services)) {
     requireCondition(!service.build && !(service.volumes || []).some(volume => volume.type === 'bind'))
   }
@@ -414,6 +552,10 @@ export function checkCompose(state, manifest, bundle, runtime, environment = pro
     requireCondition(service && service.image === (name === 'nginx' ? manifest.images.nginx : manifest.images.php))
     if (name !== 'nginx') requireCondition(service.environment.APP_ENV === 'production' && service.environment.APP_DEBUG === 'false')
   }
+  requireCondition(!Object.hasOwn(config, 'postgresCredentials'))
+  const contract = readCredentialContract(runtime, manifest)
+  if (contract !== undefined) config.postgresCredentials = contract
+  checkCredentialTarget(config)
   return config
 }
 

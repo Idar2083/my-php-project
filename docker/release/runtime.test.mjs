@@ -6,7 +6,8 @@ import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { createRuntime, ensureMinioAppCredentials } from './create-runtime.mjs'
 import { create } from './manifest.mjs'
-import { checkCompose, initialState } from './state.mjs'
+import { deploymentModel } from './release-run.mjs'
+import { checkCompose, identity, initialState, renderedEnvironment } from './state.mjs'
 
 const root = new URL('../../', import.meta.url)
 const manifest = create({ CI_COMMIT_SHA: 'a'.repeat(40), CI_PIPELINE_ID: '1',
@@ -174,5 +175,41 @@ test('legacy runtime identity upgrade fails closed on partial or duplicate app c
     assert.throws(() => ensureMinioAppCredentials(directory))
     assert.equal(fs.readFileSync(runtime, 'utf8'), contents)
     fs.unlinkSync(runtime)
+  }
+}))
+
+test('split contract survives both actual Compose renders with literal dollar and equals signs', () => fixture(directory => {
+  createRuntime(directory)
+  const runtime = join(directory, 'runtime.env')
+  const target = { mode: 'split', runtime_password: 'rt$one$$two=fixture',
+    migrator_password: 'mg$one$$two=fixture', catalog_worker_password: 'catalog-only-fixture' }
+  const contents = fs.readFileSync(runtime, 'utf8')
+  fs.writeFileSync(runtime, contents.replace(/^DB_USERNAME=.*$/m, 'DB_USERNAME=pizza_runtime')
+    .replace(/^DB_PASSWORD=.*$/m, () => "DB_PASSWORD='" + target.runtime_password + "'"))
+  fs.writeFileSync(runtime + '.' + identity(manifest) + '.postgres.json', JSON.stringify({
+    version: 1, source: { mode: 'prepared' }, target,
+  }), { mode: 0o600 })
+  const config = releaseModel(directory, runtime)
+  const frozen = deploymentModel(config, {}, manifest.images, identity(manifest))
+  const path = join(directory, 'compose.json')
+  fs.writeFileSync(path, JSON.stringify(frozen), { mode: 0o600 })
+  const result = spawnSync('docker', ['compose', '-p', config.name, '--project-directory', directory,
+    '--env-file', '/dev/null', '-f', path, 'config', '--format', 'json'], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, HOME: directory },
+  })
+  assert.equal(result.status, 0)
+  const rendered = JSON.parse(result.stdout).services
+  for (const name of ['php', 'report-worker', 'outbox-worker', 'report-scheduler', 'release-migration']) {
+    const env = renderedEnvironment(rendered[name])
+    const migration = name === 'release-migration'
+    assert.equal(env.DB_USERNAME, migration ? 'pizza_migrator' : 'pizza_runtime')
+    if (migration) {
+      for (const key of ['JWT_SECRET', 'APP_KEY', 'AWS_SECRET_ACCESS_KEY', 'YOOKASSA_SECRET_KEY', 'RABBITMQ_PASSWORD']) assert.ok(!Object.hasOwn(env, key))
+      assert.equal(env.CACHE_STORE, 'redis')
+      assert.ok(env.REDIS_PASSWORD === rendered.php.environment.REDIS_PASSWORD)
+    }
+    assert.ok(env.DB_PASSWORD === (migration ? target.migrator_password : target.runtime_password))
+    for (const secret of [renderedEnvironment(rendered.postgres).POSTGRES_PASSWORD, target.catalog_worker_password,
+      migration ? target.runtime_password : target.migrator_password]) assert.ok(!Object.values(env).includes(secret))
   }
 }))

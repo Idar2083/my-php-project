@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { ensure } from './backup-format.mjs'
+import { stoppedWriter, ensure } from './backup-format.mjs'
 import { applicationServices, infrastructureServices, descriptor, ReleaseRuntime } from './release-runtime.mjs'
 import { writerOrder } from './coordinator-docker.mjs'
 
@@ -17,8 +17,8 @@ export class RecoveryRuntime extends ReleaseRuntime {
       if (started) ensure(item.State.Running && actual.started_at === started.started_at && actual.id === started.id, 'RECOVERY_CONTAINER_RESTARTED')
       else if (!this.read('start-intent-' + name)) ensure(actual.started_at === source.started_at, 'RECOVERY_CONTAINER_RESTARTED')
       if (!this.read('start-intent-' + name) && !this.read('stop-intent-' + name) && name !== 'release-migration') ensure(actual.running === source.running, 'RECOVERY_CONTAINER_CHANGED')
-      if (this.read('stopped-' + name)) ensure(!actual.running && item.State.ExitCode === 0, 'RECOVERY_STOP_CHANGED')
-      if (name !== 'release-migration') ensure(item.State.Running || (['exited', 'created'].includes(item.State.Status) && item.State.ExitCode === 0), 'UNSAFE_RECOVERY_EXIT')
+      if (this.read('stopped-' + name)) ensure(!actual.running && stoppedWriter(item), 'RECOVERY_STOP_CHANGED')
+      if (name !== 'release-migration') ensure(item.State.Running || (['exited', 'created'].includes(item.State.Status) && stoppedWriter(item)), 'UNSAFE_RECOVERY_EXIT')
       ensure(isDeepStrictEqual(Object.keys(item.NetworkSettings.Networks).sort(), Object.keys(this.plan.networks).sort()), 'RECOVERY_NETWORK_CHANGED')
       if (item.State.Running) for (const [network, id] of Object.entries(this.plan.networks)) ensure(item.NetworkSettings.Networks[network]?.NetworkID === id, 'RECOVERY_NETWORK_CHANGED')
     }
@@ -29,7 +29,7 @@ export class RecoveryRuntime extends ReleaseRuntime {
     if (this.read('started-' + service)) return item
     this.record('start-intent-' + service, { id: item.Id })
     if (!item.State.Running) {
-      ensure(['exited', 'created'].includes(item.State.Status) && item.State.ExitCode === 0 && item.State.StartedAt === this.plan.source[service].started_at, 'RECOVERY_START_UNSAFE')
+      ensure(['exited', 'created'].includes(item.State.Status) && stoppedWriter(item) && item.State.StartedAt === this.plan.source[service].started_at, 'RECOVERY_START_UNSAFE')
       this.driver.backup.run(['start', item.Id], { discardOutput: true })
     }
     item = this.driver.backup.inspect(item.Id)
@@ -45,7 +45,7 @@ export class RecoveryRuntime extends ReleaseRuntime {
       this.record('stop-intent-' + name, { id: item.Id })
       this.driver.stop({ id: item.Id, service: name, image: item.Image, started_at: item.State.StartedAt }, this.plan.project)
       const stopped = this.guard()[name]
-      ensure(!stopped.State.Running && stopped.State.ExitCode === 0 && !stopped.State.OOMKilled, 'RECOVERY_STOP_FAILED')
+      ensure(!stopped.State.Running && stoppedWriter(stopped) && !stopped.State.OOMKilled, 'RECOVERY_STOP_FAILED')
       this.record('stopped-' + name, { id: item.Id, started_at: item.State.StartedAt })
     }
   }
@@ -56,7 +56,7 @@ export class RecoveryRuntime extends ReleaseRuntime {
     this.start('minio'); this.healthy(infrastructureServices)
     this.start('php'); this.healthy([...infrastructureServices, 'php']); this.dependencies()
     const ready = [...infrastructureServices, 'php']
-    for (const service of ['report-worker', 'outbox-worker', 'report-scheduler', 'nginx']) {
+    for (const service of [...(this.plan.source['catalog-worker'] ? ['catalog-worker'] : []), 'report-worker', 'outbox-worker', 'report-scheduler', 'nginx']) {
       this.healthy(ready); this.start(service); ready.push(service); this.healthy(ready)
     }
     this.health()

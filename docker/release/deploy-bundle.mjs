@@ -6,7 +6,7 @@ import { validate } from './manifest.mjs'
 import { publishedManifest } from './published-manifest.mjs'
 
 export const versionPattern = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
-export const bundleFiles = [
+const originalBundleFiles = [
   'docker-compose.yml', 'docker-compose.prod.yml', 'docker-compose.release.yml',
   ...['manifest.mjs', 'state.mjs', 'backup-format.mjs', 'backup.mjs', 'backup-docker.mjs',
     'coordinator.mjs', 'coordinator-docker.mjs', 'release-run.mjs', 'release-runtime.mjs',
@@ -14,7 +14,12 @@ export const bundleFiles = [
     'restore-runtime.mjs', 'restore-data.mjs', 'release.sh', 'backup.sh',
     'release-readiness.php', 'minio-service-check.php', 'minio-snapshot.php'].map(name => 'docker/release/' + name),
 ].sort()
-const extendedBundleFiles = [...bundleFiles, 'docker/release/image-diagnostics.mjs'].sort()
+const postgresBackupBundleFiles = [...originalBundleFiles, 'docker/release/postgres-backup.mjs'].sort()
+const provisionBundleFiles = [...postgresBackupBundleFiles, 'docker/release/postgresql-provision.mjs',
+  'docker/release/postgresql/prepare.sql', 'docker/release/postgresql/verify.sql', 'app/database/postgresql/table-access.sql'].sort()
+const searchBundleFiles = [...provisionBundleFiles, 'docker/release/search-infrastructure.mjs'].sort()
+export const bundleFiles = [...searchBundleFiles, 'app/database/postgresql/catalog-change-body.sql'].sort()
+const extendedBundleFiles = [...originalBundleFiles, 'docker/release/image-diagnostics.mjs'].sort()
 export const hash = value => createHash('sha256').update(value).digest('hex')
 export function requireValue(condition) { if (!condition) throw new Error('DEPLOY_VALIDATION_FAILED') }
 export function serverRoot(root) {
@@ -37,9 +42,12 @@ export function validateBundle(bundle, expected) {
   requireValue(manifest.git_sha === expected.sha && manifest.pipeline_id === expected.pipeline)
   for (const service of ['php', 'nginx']) requireValue(manifest.images[service].startsWith(expected.registry + '/' + service + '@sha256:'))
   const inventory = bundle.files && JSON.stringify(Object.keys(bundle.files).sort())
-  requireValue(inventory === JSON.stringify(bundleFiles) || inventory === JSON.stringify(extendedBundleFiles))
+  requireValue([originalBundleFiles, extendedBundleFiles, postgresBackupBundleFiles, provisionBundleFiles, searchBundleFiles, bundleFiles].some(files => inventory === JSON.stringify(files)))
   for (const file of Object.values(bundle.files)) {
     requireValue(file && Object.keys(file).sort().join() === 'content,sha256' && typeof file.content === 'string' && hash(file.content) === file.sha256)
+  }
+  if (bundle.files['docker/release/postgresql-provision.mjs']?.content.includes('catalog-change-body.sql')) {
+    requireValue(bundle.files['app/database/postgresql/catalog-change-body.sql'])
   }
   return bundle
 }

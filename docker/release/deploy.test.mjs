@@ -532,8 +532,10 @@ test('status/check are read-only, bind images/project, sanitize errors and only 
     const config = { name: 'existing-production-project', services: Object.fromEntries(
       ['php', 'report-worker', 'outbox-worker', 'report-scheduler', 'nginx'].map(name => [name, {
         image: name === 'nginx' ? first.images.nginx : first.images.php,
-        environment: { APP_ENV: 'production', APP_DEBUG: 'false' },
+        environment: name === 'nginx' ? {} : { APP_ENV: 'production', APP_DEBUG: 'false', DB_CONNECTION: 'pgsql',
+          DB_HOST: 'postgres', DB_PORT: '5432', DB_DATABASE: 'pizza', DB_USERNAME: 'pizza', DB_PASSWORD: 'fixture' },
       }])) }
+    config.services.postgres = { environment: { POSTGRES_DB: 'pizza', POSTGRES_USER: 'pizza', POSTGRES_PASSWORD: 'fixture' } }
     config.services.minio = { image: 'registry.example.test/pizza/minio-community@sha256:' + 'e'.repeat(64) }
     config.services['minio-init'] = { image: 'registry.example.test/pizza/mc-community@sha256:' + 'f'.repeat(64) }
     fs.writeFileSync(join(directory, 'docker.config'), JSON.stringify(config))

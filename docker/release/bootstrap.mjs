@@ -2,16 +2,18 @@ import fs from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { assertOperationLock, checkCandidate, identity, initialState, persist, readState } from './state.mjs'
+import { assertNoRecovery, assertOperationLock, checkApplicationCredentials, checkCandidate, containerEnvironment, credentialLabel, credentialModel, identity, initialState, persist, readState } from './state.mjs'
 import { ensure, readJson } from './backup-format.mjs'
 import { privateDirectory, jsonHash, savePlan, backupRelease } from './coordinator.mjs'
 import { applicationServices, infrastructureServices, descriptor, ReleaseRuntime } from './release-runtime.mjs'
+import { checkMount, volumeName } from './search-infrastructure.mjs'
 import { continueRelease } from './release-run.mjs'
 import { config } from './backup.mjs'
 import { validate as validateManifest } from './manifest.mjs'
 import { DockerCoordinator } from './coordinator-docker.mjs'
 
 const services = [...infrastructureServices, 'minio-init', ...applicationServices]
+const targetServices = config => config.services.elasticsearch ? [...services, 'elasticsearch'] : services
 const label = 'pizza.release-bootstrap'
 
 // Preparation only: the normal coordinator still owns backup, migration,
@@ -20,7 +22,12 @@ export class BootstrapRuntime extends ReleaseRuntime {
   candidate(item, service) {
     const config = readJson(join(this.directory, 'compose.json')).services[service]
     ensure(item.Config.Labels[label] === this.plan.operation_id && item.Image === config.image, 'BOOTSTRAP_CONTAINER_CHANGED')
-    const env = Object.fromEntries(item.Config.Env.map(value => { const i = value.indexOf('=');return [value.slice(0, i), value.slice(i + 1)] }))
+    const env = containerEnvironment(item)
+    if (service === 'elasticsearch') checkMount(item, volumeName(readJson(join(this.directory, 'compose.json'))))
+    if (applicationServices.includes(service) && service !== 'nginx') {
+      checkApplicationCredentials(env, this.passwords)
+      ensure(item.Config.Labels[credentialLabel] === config.labels?.[credentialLabel], 'RELEASE_CREDENTIAL_MODE_CHANGED')
+    }
     for (const [key, value] of Object.entries(config.environment || {})) ensure(env[key] === String(value).replaceAll('$$', '$'), 'BOOTSTRAP_ENV_CHANGED')
     if (config.command) ensure(isDeepStrictEqual(item.Config.Cmd, config.command.map(value => String(value).replaceAll('$$', '$'))), 'BOOTSTRAP_COMMAND_CHANGED')
     if (config.entrypoint) ensure(isDeepStrictEqual(item.Config.Entrypoint, config.entrypoint.map(value => String(value).replaceAll('$$', '$'))), 'BOOTSTRAP_ENTRYPOINT_CHANGED')
@@ -29,7 +36,7 @@ export class BootstrapRuntime extends ReleaseRuntime {
   guard() {
     const inventory = this.inventory()
     for (const [name, item] of Object.entries(inventory)) {
-      ensure(services.includes(name) && this.read('create-intent-' + name), 'BOOTSTRAP_UNTRACKED_CONTAINER')
+      ensure(targetServices(readJson(join(this.directory, 'compose.json'))).includes(name) && this.read('create-intent-' + name), 'BOOTSTRAP_UNTRACKED_CONTAINER')
       this.candidate(item, name)
       const created = this.read('created-' + name)
       if (created) ensure(isDeepStrictEqual({ ...descriptor(item), started_at: '', running: false }, { ...created, started_at: '', running: false }), 'BOOTSTRAP_CONTAINER_CHANGED')
@@ -39,7 +46,7 @@ export class BootstrapRuntime extends ReleaseRuntime {
       if (started) ensure(item.State.StartedAt === started.started_at && item.Id === started.id, 'BOOTSTRAP_CONTAINER_RESTARTED')
       if (!this.read('start-intent-' + name)) ensure(item.State.Status === 'created', 'BOOTSTRAP_UNTRACKED_START')
     }
-    for (const name of services) if (this.read('created-' + name)) ensure(inventory[name], 'BOOTSTRAP_CONTAINER_MISSING')
+    for (const name of targetServices(readJson(join(this.directory, 'compose.json')))) if (this.read('created-' + name)) ensure(inventory[name], 'BOOTSTRAP_CONTAINER_MISSING')
     return inventory
   }
   create(service) {
@@ -55,9 +62,11 @@ export class BootstrapRuntime extends ReleaseRuntime {
     return item
   }
   initialize() {
-    for (const service of services) this.create(service)
-    for (const service of infrastructureServices) this.start(service)
-    this.healthy(infrastructureServices)
+    const names = targetServices(readJson(join(this.directory, 'compose.json')))
+    const infra = names.includes('elasticsearch') ? [...infrastructureServices, 'elasticsearch'] : infrastructureServices
+    for (const service of names) this.create(service)
+    for (const service of infra) this.start(service)
+    this.healthy(infra)
     let item = this.guard()['minio-init']
     this.record('start-intent-minio-init', { id: item.Id })
     if (item.State.Status === 'created') this.driver.backup.run(['start', item.Id], { discardOutput: true })
@@ -71,18 +80,12 @@ export class BootstrapRuntime extends ReleaseRuntime {
 }
 
 export function bootstrapModel(configuration, driver, operation) {
-  ensure(isDeepStrictEqual(Object.keys(configuration.services).sort(), [...services].sort()), 'BOOTSTRAP_UNSUPPORTED_SERVICES')
+  ensure(isDeepStrictEqual(Object.keys(configuration.services).sort(), targetServices(configuration).slice().sort()), 'BOOTSTRAP_UNSUPPORTED_SERVICES')
   const project = configuration.name
   for (const group of ['volumes', 'networks']) for (const resource of Object.values(configuration[group] || {})) {
     ensure(!resource.external && resource.name?.startsWith(project + '_') && !resource.driver_opts && (!resource.driver || ['local', 'bridge'].includes(resource.driver)), 'BOOTSTRAP_EXTERNAL_RESOURCE')
   }
-  const pg = configuration.services.postgres.environment
-  for (const name of applicationServices.filter(name => name !== 'nginx')) {
-    const env = configuration.services[name].environment
-    ensure(env.DB_CONNECTION === 'pgsql' && env.DB_HOST === 'postgres' && String(env.DB_PORT) === '5432' &&
-      env.DB_DATABASE === pg.POSTGRES_DB && env.DB_USERNAME === pg.POSTGRES_USER && env.DB_PASSWORD === pg.POSTGRES_PASSWORD, 'BOOTSTRAP_DATABASE_CONFIG')
-  }
-  const model = structuredClone(configuration)
+  const model = credentialModel(configuration)
   for (const [name, service] of Object.entries(model.services)) {
     delete service.depends_on
     delete service.build
@@ -100,6 +103,7 @@ export function bootstrapModel(configuration, driver, operation) {
 export function bootstrapRelease(directory, manifest, bundle, runtime, backupRoot, driver) {
   assertOperationLock(directory)
   privateDirectory(directory);privateDirectory(backupRoot)
+  assertNoRecovery(directory, manifest)
   // Retain readPrivateFile's privacy policy and require owner-read for Compose,
   // without reading secrets or depending on deploy-bundle.mjs (not shipped).
   try {
@@ -123,6 +127,7 @@ export function bootstrapRelease(directory, manifest, bundle, runtime, backupRoo
       ensure(driver.backup.run([kind, 'ls', '--filter', `label=com.docker.compose.project=${project}`, '--format', '{{.Name}}']) === '', 'BOOTSTRAP_RESOURCE_EXISTS')
     }
     driver.images(manifest, true)
+    if (configuration.services.elasticsearch) driver.backup.run(['pull', '--quiet', configuration.services.elasticsearch.image], { discardOutput: true })
     const model = bootstrapModel(configuration, driver, identity(manifest))
     if (!fs.existsSync(folder)) fs.mkdirSync(folder, { mode: 0o700 })
     privateDirectory(folder)
@@ -138,7 +143,7 @@ export function bootstrapRelease(directory, manifest, bundle, runtime, backupRoo
   ensure(jsonHash(readJson(join(folder, 'compose.json'))) === compose_sha256, 'BOOTSTRAP_CONFIG_CHANGED')
   const settingsPath = join(folder, 'backup-settings.json')
   if (!fs.existsSync(join(directory, 'state.json'))) {
-    const preparation = new BootstrapRuntime(driver, folder, plan)
+    const preparation = new BootstrapRuntime(driver, folder, { ...plan, search: !!configuration.services.elasticsearch }, configuration)
     const inventory = preparation.initialize()
     driver.backup.config = { ...driver.backup.config, postgres_container: inventory.postgres.Id, minio_container: inventory.minio.Id, utility_image: driver.image(manifest.images.php) }
     // No application process has run. An unexpected schema blocks adoption;

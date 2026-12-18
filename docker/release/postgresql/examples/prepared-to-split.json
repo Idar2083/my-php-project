@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "source": { "mode": "prepared" },
+  "target": {
+    "mode": "split",
+    "runtime_password": "<runtime-password>",
+    "migrator_password": "<migrator-password>",
+    "catalog_worker_password": "<catalog-worker-password>"
+  }
+}

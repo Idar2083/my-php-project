@@ -1,0 +1,37 @@
+# Set CATALOG_RUNTIME_PASSWORD and CATALOG_WORKER_PASSWORD in the local Compose
+# environment to the corresponding passwords from the provisioned PostgreSQL contract.
+services:
+  php:
+    environment:
+      DB_USERNAME: pizza_runtime
+      DB_PASSWORD: ${CATALOG_RUNTIME_PASSWORD:?Set the runtime database password}
+  catalog-worker:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      target: dev
+    command: ["php", "artisan", "catalog:sync-products"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(trim(file_get_contents('/proc/1/cmdline'), chr(0)) === implode(chr(0), ['php', 'artisan', 'catalog:sync-products']) ? 0 : 1);"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    environment:
+      LOG_CHANNEL: stderr
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_DATABASE: ${POSTGRES_DB}
+      DB_USERNAME: pizza_catalog_worker
+      DB_PASSWORD: ${CATALOG_WORKER_PASSWORD:?Set the catalog worker password}
+      ELASTICSEARCH_HOST: ${ELASTICSEARCH_HOST:-http://elasticsearch:9200}
+      ELASTICSEARCH_WRITE_ALIAS: ${ELASTICSEARCH_WRITE_ALIAS:-products-write}
+      ELASTICSEARCH_PRODUCTS_INDEX: ${ELASTICSEARCH_PRODUCTS_INDEX:-products-v1}
+    volumes:
+      - ./app:/var/www/app:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy

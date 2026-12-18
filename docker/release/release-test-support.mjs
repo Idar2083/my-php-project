@@ -1,4 +1,6 @@
+import { checkSearchInventory } from './search-infrastructure.mjs'
 import fs from 'node:fs'
+import { checkCredentialTarget, checkReleaseSource, containerEnvironment } from './state.mjs'
 import { FakeCoordinator } from './coordinator-test-support.mjs'
 
 export class FakeReleaseDriver extends FakeCoordinator {
@@ -9,6 +11,11 @@ export class FakeReleaseDriver extends FakeCoordinator {
       minioImage: fixtures.containers.minio?.Image ?? this.backup.source.minioImage }
     this.backup.config = { schema_version: 1, project: 'pizza-backup-test', reserve_bytes: 67108864,
       postgres_container: fixtures.containers.postgres?.Id ?? '0'.repeat(64), minio_container: fixtures.containers.minio?.Id ?? '0'.repeat(64), utility_image: 'sha256:' + 'e'.repeat(64) }
+    const roleContract = this.backup.roleContract
+    this.backup.roleContract = () => {
+      const pg = containerEnvironment(this.read().containers.postgres)
+      return { ...roleContract(), database: pg.POSTGRES_DB, admin: pg.POSTGRES_USER }
+    }
     this.backup.pg = () => { this.hit('empty-database');return this.read().database_objects ? '1' : '0' }
     this.backup.run = args => this.run(args)
     this.backup.inspect = id => {
@@ -34,7 +41,13 @@ export class FakeReleaseDriver extends FakeCoordinator {
     this.hit('check')
     const config = structuredClone(this.read().compose)
     if (this.read().configuration) config.services.php.environment.APP_URL = 'changed'
+    checkCredentialTarget(config)
     return config
+  }
+  snapshot(state, configuration) {
+    checkSearchInventory(Object.values(this.read().containers), this.backup.expectedSearch)
+    if (configuration) checkReleaseSource(configuration, this.read().containers, state, state.operation.manifest)
+    return super.snapshot()
   }
   image(ref) { return ref.startsWith('sha256:') ? ref : 'sha256:' + ref.split('@sha256:')[1] }
   stop(writer) {
@@ -49,12 +62,22 @@ export class FakeReleaseDriver extends FakeCoordinator {
     }
     super.stop(writer)
     const value = this.read(), item = value.containers[writer.service]
-    Object.assign(item.State, { Running: false, Status: 'exited' })
+    if (item.State.Running) Object.assign(item.State, { Running: false, Status: 'exited' })
     this.write(value);this.hit('after-stop:' + writer.service)
   }
   run(args) {
     let value = this.read()
     if (args[0] === 'image') return JSON.stringify([{ Id: this.image(args.at(-1)) }])
+    if (args[0] === 'pull') return ''
+    if (args[0] === 'volume' && value.searchVolumes) {
+      const name = args.at(-1)
+      if (args[1] === 'ls') return Object.keys(value.searchVolumes).filter(key => args.includes('name=^' + key + '$')).join('\n')
+      if (args[1] === 'create') {
+        value.searchVolumes[name] = { Name: name, Driver: 'local', Labels: { 'pizza.release-operation': args[3].split('=')[1] } }
+        this.write(value)
+      }
+      return JSON.stringify([value.searchVolumes[name]])
+    }
     if (['volume', 'network'].includes(args[0])) return value.existing_resource ? 'pizza-backup-test_data' : ''
     if (args[0] === 'ps') return Object.values(value.containers).map(item => item.Id).join('\n')
     if (args[0] === 'compose') {
@@ -71,7 +94,7 @@ export class FakeReleaseDriver extends FakeCoordinator {
       this.hit('create:' + name); value = this.read()
       const config = model.services[name]
       const item = container(name, config, ++value.counter)
-      if (value.restoreMode) item.Mounts = (config.volumes || []).map(mount => ({ Type: 'volume',
+      if (value.restoreMode || name === 'elasticsearch') item.Mounts = (config.volumes || []).map(mount => ({ Type: 'volume',
         Name: model.volumes[mount.source].name, Destination: mount.target, RW: true }))
       item.Image = config.image
       item.Config.Labels = { ...item.Config.Labels, ...config.labels }
@@ -80,7 +103,7 @@ export class FakeReleaseDriver extends FakeCoordinator {
       this.hit('after-create:' + name)
       return ''
     }
-    const name = Object.keys(value.containers).find(name => value.containers[name].Id === (args[1] === '-i' ? args[2] : args[1]))
+    const name = Object.keys(value.containers).find(name => value.containers[name].Id === (['-i', '-f'].includes(args[1]) ? args[2] : args[1]))
     if (args[0] === 'start') {
       this.hit('start:' + name); value = this.read()
       const item = value.containers[name]
@@ -122,7 +145,6 @@ export class FakeReleaseDriver extends FakeCoordinator {
 
 export function container(name, config = {}, index = 1) {
   const env = Object.entries(config.environment || {}).map(([key, value]) => `${key}=${String(value).replaceAll('$$', '$')}`)
-  if (name === 'postgres') env.push('POSTGRES_DB=pizza', 'POSTGRES_USER=pizza', 'POSTGRES_PASSWORD=' + String(config.environment?.DB_PASSWORD || 'public-fixture').replaceAll('$$', '$'))
   return { Id: index.toString(16).padStart(64, '0'), Image: 'sha256:' + 'e'.repeat(64), RestartCount: 0,
     Config: { Labels: { 'com.docker.compose.project': 'pizza-backup-test', 'com.docker.compose.service': name },
       Env: env, Cmd: config.command || ['default'], Entrypoint: config.entrypoint || ['default'], Healthcheck: { Test: config.healthcheck?.test?.map(value => value.replaceAll('$$', '$')) || ['CMD', 'true'] } },

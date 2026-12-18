@@ -1,3 +1,4 @@
+import { expectedSearch, retainedModel, planSearch } from './search-infrastructure.mjs'
 import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
@@ -36,9 +37,30 @@ function prepare(directory, manifest, bundle, runtime, backupRoot, driver, inclu
   const configuration = atReleaseStage('compose-check', () => driver.check(state, manifest, bundle, runtime))
   // An already committed release is never quiesced again by a retry.
   if (!next.operation) return state
-  atReleaseStage('source-inventory', () => driver.snapshot(state))
+  const binding = configurationHash(configuration, driver.backup.config, backupRoot)
+  if (state.operation?.configuration_sha256) ensure(state.operation.configuration_sha256 === binding, 'RELEASE_CONFIG_CHANGED')
+  // An old state without a digest can resume an explicit contract only if its quiesce plan already bound it.
+  else if (state.operation && configuration.postgresCredentials) {
+    ensure(state.operation.phase !== 'prepared', 'RELEASE_CONFIG_CHANGED')
+    if (state.operation.phase === 'images_ready') {
+      const plan = readJson(join(directory, `quiesce-${identity(manifest)}-${state.revision}.json`))
+      ensure(plan.configuration_sha256 === binding, 'RELEASE_CONFIG_CHANGED')
+    }
+  }
+  let searchPlan
+  if (configuration.services?.elasticsearch) {
+    const sourceModel = retainedModel(directory, state, manifest, driver)
+    driver.backup.expectedSearch = expectedSearch(sourceModel)
+    searchPlan = planSearch(driver, sourceModel, configuration, identity(manifest), next.operation.phase === 'prepared')
+    if (!searchPlan.retained) {
+      const occupied = driver.backup.run(['volume', 'ls', '--filter', 'name=^' + searchPlan.volume + '$', '--format', '{{.Name}}'])
+      ensure(!occupied, 'SEARCH_VOLUME_CONFLICT')
+    }
+  }
+  const writers = atReleaseStage('source-inventory', () => driver.snapshot(next, configuration))
   if (!state.operation) {
-    atReleaseStage('prepared-persist', () => persist(directory, state, next))
+    next.operation.configuration_sha256 = binding
+    atReleaseStage('prepared-persist', () => persist(directory, state, next, { configuration_sha256: binding }))
     state = next
   }
   if (state.operation.phase === 'prepared') {
@@ -53,7 +75,7 @@ function prepare(directory, manifest, bundle, runtime, backupRoot, driver, inclu
   const readyRevision = state.revision - ({ images_ready: 0, quiescing: 1, quiesced: 2, backup_ready: 3 }[state.operation.phase])
   const planPath = join(directory, `quiesce-${identity(manifest)}-${readyRevision}.json`)
   const expected = { schema_version: 1, project: state.project, operation_id: identity(manifest), state_revision: readyRevision,
-    configuration_sha256: configurationHash(configuration, driver.backup.config, backupRoot), writers: driver.snapshot(state) }
+    configuration_sha256: binding, writers, ...(searchPlan && { search: searchPlan }) }
   let receipt
   if (state.operation.phase === 'images_ready') {
     receipt = preflight(state, backupRoot, driver.backup)
@@ -118,7 +140,7 @@ export function backupRelease(directory, manifest, bundle, runtime, backupRoot, 
   // Validate ownership/revision before attempting a restore. Never skip an
   // existing published copy on verification failure or silently replace it.
   checkBackupCandidate(state, manifest, verifyBackup(backupPath, driver.backup))
-  restoreTest(backupPath, driver.backup)
+  restoreTest(backupPath, driver.backup, true)
   // Recheck the original durable plan, not a fresh baseline captured after the
   // copy: a restart/configuration change during dump/verify/restore must fail.
   prepare(directory, manifest, bundle, runtime, backupRoot, driver, true)

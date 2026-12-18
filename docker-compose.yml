@@ -46,6 +46,9 @@ services:
         YOOKASSA_PUBLIC_BASE_URL: ${YOOKASSA_PUBLIC_BASE_URL:-}
         YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
 
+        ELASTICSEARCH_HOST: ${ELASTICSEARCH_HOST:-http://elasticsearch:9200}
+        ELASTICSEARCH_WRITE_ALIAS: ${ELASTICSEARCH_WRITE_ALIAS:-products-write}
+        ELASTICSEARCH_PRODUCTS_INDEX: ${ELASTICSEARCH_PRODUCTS_INDEX:-products-v1}
         DB_HOST: postgres
         DB_PORT: 5432
         DB_DATABASE: ${POSTGRES_DB}
@@ -114,8 +117,24 @@ services:
       php:
         condition: service_healthy
 
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0@sha256:af6b869f3145a0f58406a780a6a212e50f54ab52f7eee94b402790d45858cb17
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: ${ELASTICSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
   postgres:
     image: postgres:15-alpine
+    command: ["postgres", "-c", "max_prepared_transactions=1"]
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -268,6 +287,7 @@ services:
         mc ls "application/$${MINIO_BUCKET}/reports/" >/dev/null 2>&1 || { echo "MinIO application policy verification failed." >&2; exit 1; }
 
 volumes:
+  elasticsearch_data:
   pg_data:
   rabbitmq_data:
   minio_data:

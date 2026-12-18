@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { create } from './manifest.mjs'
+import { jsonHash } from './coordinator.mjs'
 import { initialState, identity } from './state.mjs'
 import { writerOrder } from './coordinator-docker.mjs'
 import { applicationServices, infrastructureServices, descriptor } from './release-runtime.mjs'
@@ -42,7 +43,7 @@ function execute(directory, operation = 'recoverRelease', code = '') {
     ` },
   })
 }
-async function fixture(run, password = 'public-fixture', current = baseline.current) {
+async function fixture(run, password = 'public-fixture', current = baseline.current, setup) {
   const directory = fs.mkdtempSync(join(tmpdir(), 'pizza-release-run-'))
   try {
     fs.mkdirSync(join(directory, 'backup'), { mode: 0o700 })
@@ -57,7 +58,8 @@ async function fixture(run, password = 'public-fixture', current = baseline.curr
     compose.volumes = { pg: { name: 'pizza-backup-test_pg' }, files: { name: 'pizza-backup-test_files' } }
     fs.writeFileSync(join(directory, 'fixture.json'), JSON.stringify({ calls: [], stops: [], counter: 100, compose,
       containers: Object.fromEntries(names.map((name, index) => [name, { ...container(name, compose.services[name], index + 1), Image: applicationServices.includes(name) ? 'sha256:' + current.images[name === 'nginx' ? 'nginx' : 'php'].split('@sha256:')[1] : 'sha256:' + 'e'.repeat(64) }])),
-      writers: writerOrder.map((service, index) => ({ id: (names.indexOf(service) + 1).toString(16).padStart(64, '0'), service, image: applicationServices.includes(service) ? 'sha256:' + current.images[service === 'nginx' ? 'nginx' : 'php'].split('@sha256:')[1] : 'sha256:' + 'e'.repeat(64), started_at: 'initial', running: true, exit_code: 0, oom: false })) }))
+      writers: writerOrder.filter(service => names.includes(service)).map((service, index) => ({ id: (names.indexOf(service) + 1).toString(16).padStart(64, '0'), service, image: applicationServices.includes(service) ? 'sha256:' + current.images[service === 'nginx' ? 'nginx' : 'php'].split('@sha256:')[1] : 'sha256:' + 'e'.repeat(64), started_at: 'initial', running: true, exit_code: 0, oom: false })) }))
+    if (setup) change(directory, setup(read(directory), directory))
     const result = execute(directory, 'backupRelease')
     assert.equal(result.status, 0, result.stderr)
     change(directory, { calls: [] })
@@ -130,7 +132,7 @@ for (const failure of ['create:release-migration', 'migration', 'start:php', 'st
     assert.deepEqual(state(directory).current, baseline.current)
     const data = read(directory)
     assert.equal(data.calls.some(call => call.startsWith('start:') || call === 'migration' || call.startsWith('create:')), false)
-    assert.ok(writerOrder.every(name => !data.containers[name].State.Running))
+    assert.ok(writerOrder.every(name => !data.containers[name]?.State.Running))
     assert.equal(fs.existsSync(join(recoveryFolder(directory), 'rollback-succeeded.json')), false)
     assert.equal(JSON.parse(fs.readFileSync(join(recoveryFolder(directory), 'recovery-required.json'))).reason, 'schema_may_have_changed')
     assert.equal(execute(directory, 'continueRelease').status, 1)
@@ -171,7 +173,7 @@ test('SIGKILL during manual quiesce resumes stopping and never reports rollback 
   assert.equal(state(directory).operation.phase, 'recovery_required')
   change(directory, { kill: null })
   assert.equal(execute(directory).status, 1)
-  assert.ok(writerOrder.every(name => !read(directory).containers[name].State.Running))
+  assert.ok(writerOrder.every(name => !read(directory).containers[name]?.State.Running))
   assert.equal(read(directory).calls.some(call => call.startsWith('start:')), false)
 }))
 
@@ -238,7 +240,7 @@ for (const service of ['nginx', 'php', 'minio']) {
     assert.equal(state(directory).operation.phase, 'recovery_required')
     change(directory, { fail: null })
     assert.equal(execute(directory).status, 1)
-    assert.ok(writerOrder.every(name => !read(directory).containers[name].State.Running))
+    assert.ok(writerOrder.every(name => !read(directory).containers[name]?.State.Running))
     assert.equal(read(directory).calls.some(call => call.startsWith('start:')), false)
   }))
 }
@@ -526,3 +528,114 @@ test('recover uses the same nonblocking CLI lock as deploy and rollback', () => 
     const exited = new Promise(resolve => holder.once('exit', resolve));holder.stdin.end('done\n');await exited
   }
 }))
+
+test('prepared migration failure preserves recovery_required and blocks release after contract drift', () => fixture(directory => {
+  change(directory, { migration_exit: 1 })
+  assert.equal(execute(directory, 'continueRelease').status, 1)
+  assert.equal(execute(directory).status, 1)
+  const pending = state(directory)
+  assert.equal(pending.operation.phase, 'recovery_required')
+  assert.deepEqual(pending.current, baseline.current)
+  assert.deepEqual(pending.previous, baseline.previous)
+  const compose = read(directory).compose
+  compose.postgresCredentials.target.runtime_password += '-changed'
+  change(directory, { compose, calls: [] })
+  for (const operation of ['continueRelease', 'backupRelease', 'recoverRelease']) {
+    assert.equal(execute(directory, operation).status, 1)
+    assert.deepEqual(state(directory), pending)
+  }
+  assert.deepEqual(read(directory).calls, ['check'])
+}, 'public-fixture', baseline.current, value => {
+  value.compose.postgresCredentials = { version: 1, source: { mode: 'legacy' }, target: {
+    mode: 'prepared', runtime_password: 'prepared-runtime', migrator_password: 'prepared-migrator', catalog_worker_password: 'prepared-catalog',
+  } }
+  return value
+}))
+
+test('recovery rejects a changed frozen migration model before adopting partially started containers', () => fixture(directory => {
+  change(directory, { fail: 'start:php' })
+  assert.equal(execute(directory, 'continueRelease').status, 1)
+  const before = state(directory), path = join(folder(directory), 'compose.json')
+  const frozen = JSON.parse(fs.readFileSync(path))
+  frozen.services['release-migration'].environment.DB_PASSWORD = 'unrelated-fixture'
+  fs.writeFileSync(path, JSON.stringify(frozen))
+  change(directory, { fail: null, calls: [] })
+  assert.equal(execute(directory).status, 1)
+  assert.deepEqual(state(directory), before)
+  assert.equal(read(directory).calls.some(call => call.startsWith('start:') || call.startsWith('stop:') || call === 'restore'), false)
+}))
+
+test('rollback to prepared validates the retained source independently of its split candidate', () => fixture(directory => {
+  const before = state(directory)
+  const altered = structuredClone(before)
+  altered.operation.configuration_sha256 = '0'.repeat(64)
+  fs.writeFileSync(join(directory, 'state.json'), JSON.stringify(altered))
+  assert.equal(execute(directory).status, 1)
+  assert.deepEqual(read(directory).calls, ['check'])
+  assert.deepEqual(state(directory), altered)
+
+  fs.writeFileSync(join(directory, 'state.json'), JSON.stringify(before))
+  const result = execute(directory)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(state(directory).operation, null)
+  assert.deepEqual(state(directory).current, before.current)
+  assert.deepEqual(state(directory).previous, before.previous)
+  for (const name of applicationServices.filter(name => name !== 'nginx')) {
+    const item = read(directory).containers[name]
+    assert.equal(item.Config.Labels['pizza.postgres-credentials'], 'prepared')
+    assert.ok(item.Config.Env.includes('DB_PASSWORD=public-fixture'))
+  }
+  assert.equal(read(directory).calls.includes('migration'), false)
+}, 'public-fixture', baseline.current, value => {
+  value.compose.postgresCredentials = { version: 1, source: { mode: 'prepared' }, target: {
+    mode: 'split', runtime_password: 'target-runtime', migrator_password: 'target-migrator', catalog_worker_password: 'target-catalog',
+  } }
+  for (const name of applicationServices.filter(name => name !== 'nginx')) {
+    Object.assign(value.compose.services[name].environment, { DB_USERNAME: 'pizza_runtime', DB_PASSWORD: 'target-runtime' })
+    value.containers[name].Config.Labels['pizza.postgres-credentials'] = 'prepared'
+  }
+  return value
+}))
+
+for (const retained of [false, true]) {
+  test('Elasticsearch restore with source projection ' + (retained ? 'present' : 'absent'), () => fixture(directory => {
+    failedUpgrade(directory)
+    assert.equal(state(directory).operation.phase, 'starting')
+    const source = retained ? '' : "const check=driver.check.bind(driver);driver.check=(state,m,...rest)=>{const c=check(state,m,...rest);if(m.pipeline_id==='122'){delete c.services.elasticsearch;delete c.volumes.es}return c};"
+    const result = execute(directory, 'restoreRelease', restoreCode + source)
+    assert.equal(result.status, 0, result.stderr)
+    const stored = state(directory), item = read(directory).containers.elasticsearch
+    assert.deepEqual(stored.current, baseline.current)
+    if (retained) {
+      assert.match(stored.data.elasticsearch, /^pizza-recovered-.*-es$/)
+      assert.equal(item.Mounts[0].Name, stored.data.elasticsearch)
+      assert.ok(item.State.Running)
+    } else {
+      assert.equal(item, undefined)
+      assert.equal(stored.data.elasticsearch, undefined)
+    }
+  }, 'public-fixture', baseline.current, (data, directory) => {
+    const id = identity(baseline.current), folder = join(directory, 'launch-' + id + '-5')
+    fs.mkdirSync(folder)
+    const model = structuredClone(data.compose)
+    const service = { image: 'docker.elastic.co/elasticsearch/elasticsearch:9.6.0@sha256:' + 'a'.repeat(64),
+      healthcheck: { test: ['CMD', 'true'] }, volumes: [{ type: 'volume', source: 'es', target: '/usr/share/elasticsearch/data' }] }
+    data.compose.services.elasticsearch = service
+    data.compose.volumes.es = { name: data.compose.name + '_es' }
+    if (retained) {
+      const config = { ...service, image: 'sha256:' + 'a'.repeat(64), labels: { 'pizza.release-operation': id }, pull_policy: 'never' }
+      model.services.elasticsearch = config
+      model.volumes.es = data.compose.volumes.es
+      const item = container('elasticsearch', config, 96)
+      item.Image = config.image
+      Object.assign(item.Config.Labels, config.labels)
+      item.Mounts = [{ Type: 'volume', Destination: service.volumes[0].target, Name: model.volumes.es.name, RW: true }]
+      data.containers.elasticsearch = item
+      fs.writeFileSync(join(folder, 'created-elasticsearch.json'), JSON.stringify(descriptor(item)))
+    }
+    fs.writeFileSync(join(folder, 'compose.json'), JSON.stringify(model))
+    fs.writeFileSync(join(folder, 'plan.json'), JSON.stringify({ operation_id: id, project: baseline.project, compose_sha256: jsonHash(model) }))
+    fs.writeFileSync(join(folder, 'release-succeeded.json'), JSON.stringify({ release_id: id, project: baseline.project, revision: 10 }))
+    return { ...data, searchVolumes: {} }
+  }))
+}
