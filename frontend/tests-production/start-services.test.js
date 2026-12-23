@@ -37,12 +37,19 @@ if (a[0] === 'inspect') {
     Log: [{ ExitCode: -1, Output: 'Health check exceeded timeout; probe-secret' }] } }));
 }
 if (a[0] === 'compose') {
-  if (a.includes('ps')) { log('ps'); say('a'.repeat(64)); }
-  if (a.includes('logs')) { log('logs'); say('BOOT FAILED broker-secret'); }
-  if (a.includes('up')) { log('up'); process.exitCode = 23; }
+  if (a.includes('ps') && a.at(-1) === 'postgres') { log('ps-postgres'); say('b'.repeat(64)); }
+  if (a.includes('exec') && a.includes('psql') && a.includes('-c') &&
+      a.at(-1) === 'SELECT paused, phase FROM public.catalog_search_control WHERE id = 1') {
+    log('verify-postgres');
+    say('t|initialize');
+  }
+  if (a.includes('ps') && a.at(-1) === 'rabbitmq') { log('ps'); say('a'.repeat(64)); }
+  if (a.includes('logs') && a.at(-1) === 'rabbitmq') { log('logs'); say('BOOT FAILED broker-secret'); }
+  if (a.includes('up') && a.at(-1) === 'postgres') log('up-postgres');
+  if (a.includes('up') && a.at(-2) === 'php' && a.at(-1) === 'nginx') { log('up'); process.exitCode = 23; }
   if (a.includes('down')) { log('down'); process.exitCode = 41; }
   if (a.includes('config')) {
-    for (const key of ['APP_KEY', 'JWT_SECRET', 'MINIO_APP_USER', 'MINIO_APP_PASSWORD']) {
+    for (const key of ['APP_KEY', 'JWT_SECRET', 'ELASTICSEARCH_PASSWORD', 'MINIO_APP_USER', 'MINIO_APP_PASSWORD']) {
       if (process.env[key] === '') { console.error(key); process.exit(1); }
     }
     if (a.includes('--format')) say(JSON.stringify({ services: {
@@ -59,7 +66,7 @@ if (a[0] === 'compose') {
       encoding: 'utf8', timeout: 20000,
     })
     assert.equal(result.status, 23, result.stderr)
-    assert.equal(readFileSync(calls, 'utf8'), 'up\nps\ninspect\nlogs\ndown\n')
+    assert.equal(readFileSync(calls, 'utf8'), 'up-postgres\nps-postgres\nverify-postgres\nup\nps\ninspect\nlogs\ndown\n')
     assert.match(result.stderr, /"restartCount":2/)
     assert.match(result.stderr, /"exitCode":-1,"signals":\["timeout"\]/)
     assert.match(result.stderr, /RabbitMQ log summary .*boot_failed/)

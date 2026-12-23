@@ -34,9 +34,9 @@ function check(bool $result, string $message): void
 }
 
 if ($argv[1] === 'migrate-legacy') {
-    // Reproduce a pre-catalog installation before the first role preparation.
+    // Reproduce v1.0.22 before the first role preparation.
     $paths = array_filter(glob($base . '/database/migrations/*.php'), static fn (string $path): bool =>
-        basename($path) <= '2026_12_15_000000_grant_split_database_access.php');
+        basename($path) <= '2026_12_06_000000_add_payment_submission_evidence.php');
     exit($app->handleCommand(new ArrayInput(['command' => 'migrate', '--force' => true, '--realpath' => true, '--path' => array_values($paths)])));
 }
 

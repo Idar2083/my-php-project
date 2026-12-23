@@ -1,16 +1,81 @@
-import { createHmac } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { ensure, readJson, savePlan } from './backup-format.mjs'
 import { descriptor } from './release-runtime.mjs'
-import { identity } from './state.mjs'
+import { checkCompose, identity, renderedEnvironment, searchPasswordEntry } from './state.mjs'
 import { jsonHash } from './coordinator.mjs'
 
 export const search = 'elasticsearch'
 export const dataPath = '/usr/share/elasticsearch/data'
 const operationLabel = 'pizza.release-operation'
 const read = path => fs.existsSync(path) ? readJson(path) : null
+
+// Check both existing and staged credentials before any release binding.
+export function checkCatalogPrerequisites(model, driver) {
+  if (!model.services?.elasticsearch || !model.services.php.environment.ELASTICSEARCH_WRITE_ALIAS) return
+  const security = renderedEnvironment(model.services.elasticsearch)
+  const password = security.ELASTIC_PASSWORD
+  ensure(String(security['xpack.security.enabled']) === 'true' && password, 'INVALID_SEARCH_RUNTIME')
+  for (const [name, service] of Object.entries(model.services)) {
+    if (name === search) continue
+    for (const value of Object.values(renderedEnvironment(service))) {
+      ensure(typeof value !== 'string' || !value.includes(password), 'INVALID_SEARCH_RUNTIME')
+    }
+  }
+  driver.checkCatalogDatabase(model)
+}
+
+// Called only from locked preparation, before the first configuration binding.
+// A missing secret for an existing node requires recovery, never rotation.
+export function prepareSearchRuntime(directory, state, manifest, bundle, runtime, driver) {
+  const parent = dirname(runtime), folder = fs.lstatSync(parent), file = fs.lstatSync(runtime)
+  ensure(folder.isDirectory() && folder.uid === process.getuid() && !(folder.mode & 0o077) &&
+    fs.realpathSync(parent) === parent && file.isFile() && file.uid === process.getuid() &&
+    (file.mode & 0o7777) === 0o600 && file.nlink === 1, 'UNSAFE_SEARCH_RUNTIME')
+  const original = fs.readFileSync(runtime)
+  const content = original.toString('utf8')
+  ensure(original.equals(Buffer.from(content)), 'INVALID_SEARCH_RUNTIME')
+  const entry = searchPasswordEntry(content)
+  // Never replace a reference, quoted secret or ambiguous assignment.
+  if (entry) ensure(/^[ \t]*(?:export[ \t]+)?ELASTICSEARCH_PASSWORD[ \t]*=[ \t]*(?:''|"")?[ \t]*$/.test(entry[0]),
+    'INVALID_SEARCH_RUNTIME')
+
+  ensure(!state.data?.elasticsearch && !retainedModel(directory, state, manifest, driver).model?.services.elasticsearch,
+    'MISSING_ELASTICSEARCH_PASSWORD')
+  const backup = driver.backup
+  const nodes = backup.run(['ps', '-aq', '--filter', 'label=com.docker.compose.project=' + state.project,
+    '--filter', 'label=com.docker.compose.service=elasticsearch'])
+  const volumes = backup.run(['volume', 'ls', '--format', '{{.Name}}']).split(/\s+/)
+  ensure(!nodes && !volumes.some(name => /^pizza-recovered-[a-f0-9]+-es$/.test(name)), 'MISSING_ELASTICSEARCH_PASSWORD')
+
+  const password = randomBytes(32).toString('hex')
+  const assignment = 'ELASTICSEARCH_PASSWORD=' + password
+  const newline = content.includes('\r\n') ? '\r\n' : '\n'
+  const updated = entry ? content.slice(0, entry.index) + assignment + content.slice(entry.index + entry[0].length)
+    : content + (content.endsWith('\n') ? '' : newline) + assignment + newline
+  const temporary = fs.mkdtempSync(join(parent, '.runtime-search-'))
+  try {
+    const staged = join(temporary, 'runtime.env')
+    const fd = fs.openSync(staged, 'wx', 0o600)
+    try {
+      fs.writeFileSync(fd, updated)
+      fs.fsyncSync(fd)
+    } finally { fs.closeSync(fd) }
+    const model = checkCompose(state, manifest, bundle, runtime, backup.env, staged)
+    ensure(model.services.elasticsearch?.environment?.ELASTIC_PASSWORD === password, 'INVALID_SEARCH_RUNTIME')
+    const base = volumeName(model)
+    ensure(!volumes.some(name => name === base || name.startsWith(base + '-')), 'SEARCH_VOLUME_CONFLICT')
+    checkCatalogPrerequisites(model, driver)
+    const current = fs.lstatSync(runtime)
+    ensure(current.dev === file.dev && current.ino === file.ino && current.ctimeMs === file.ctimeMs &&
+      fs.readFileSync(runtime).equals(original), 'SEARCH_RUNTIME_CHANGED')
+    fs.renameSync(staged, runtime)
+    const parentFd = fs.openSync(parent, 'r')
+    try { fs.fsyncSync(parentFd) } finally { fs.closeSync(parentFd) }
+  } finally { fs.rmSync(temporary, { recursive: true }) }
+}
 
 // Resolve the model of the last successful launch of current, including a
 // recovery that promoted different volumes without changing the manifest.

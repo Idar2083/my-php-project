@@ -383,7 +383,7 @@ export function composeProcessEnvironment(environment, manifest) {
 // Compose may include interpolated runtime values in stderr. Emit fixed reason codes only.
 export function composeFailureReason(result) {
   const stderr = result.stderr ?? ''
-  const missing = /\brequired variable (MINIO_APP_USER|MINIO_APP_PASSWORD) is missing a value\b/.exec(stderr)
+  const missing = /\brequired variable (MINIO_APP_USER|MINIO_APP_PASSWORD|ELASTICSEARCH_PASSWORD) is missing a value\b/.exec(stderr)
   if (missing) return `MISSING_${missing[1]}`
   if (/^invalid (?:IP address|hostPort|containerPort|port)(?: format)?:/mi.test(stderr)) return 'COMPOSE_INVALID_PORT_MAPPING'
   if (result.error?.code === 'ETIMEDOUT') return 'COMPOSE_RENDER_TIMEOUT'
@@ -525,16 +525,24 @@ export function credentialModel(config) {
   return model
 }
 
-export function checkCompose(state, manifest, bundle, runtime, environment = process.env) {
+export function searchPasswordEntry(content) {
+  const entries = [...content.matchAll(/^[^\S\r\n]*(?:export[ \t]+)?ELASTICSEARCH_PASSWORD[ \t]*(?:[=:][^\r\n]*|#[^\r\n]*|)$/gm)]
+  if (entries.length > 1) throw new Error('DUPLICATE_ELASTICSEARCH_PASSWORD')
+  return entries[0]
+}
+
+// A staged env file must still use the original candidate's PostgreSQL contract.
+export function checkCompose(state, manifest, bundle, runtime, environment = process.env, envFile = runtime) {
   const result = spawnSync('docker', [
     'compose', '--project-name', state.project, '--project-directory', bundle,
-    '--env-file', join(bundle, '.env'), '--env-file', runtime,
+    '--env-file', join(bundle, '.env'), '--env-file', envFile,
     '-f', join(bundle, 'docker-compose.yml'), '-f', join(bundle, 'docker-compose.prod.yml'),
     '-f', join(bundle, 'docker-compose.release.yml'), 'config', '--format', 'json',
   ], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 30000,
     env: composeProcessEnvironment(environment, manifest) })
   if (result.status !== 0) throw new Error(composeFailureReason(result))
   const config = JSON.parse(result.stdout)
+  if (config.services.elasticsearch) searchPasswordEntry(fs.readFileSync(envFile, 'utf8'))
   // A data recovery promotes fresh volumes atomically with state completion.
   // All future releases must use those volumes, never the damaged originals.
   if (state.data) for (const [name, destination] of [['postgres', '/var/lib/postgresql/data'], ['minio', '/data'], ...(state.data.elasticsearch ? [['elasticsearch', '/usr/share/elasticsearch/data']] : [])]) {

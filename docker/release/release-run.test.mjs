@@ -9,8 +9,9 @@ import { DockerBackup } from './backup-docker.mjs'
 import { create } from './manifest.mjs'
 import { jsonHash } from './coordinator.mjs'
 import { identity, initialState } from './state.mjs'
-import { writerOrder } from './coordinator-docker.mjs'
+import { atReleaseStage, DockerCoordinator, writerOrder } from './coordinator-docker.mjs'
 import { applicationServices, infrastructureServices, descriptor } from './release-runtime.mjs'
+import { releaseFailureDiagnostic } from './deploy-bundle.mjs'
 import { container } from './release-test-support.mjs'
 
 const coordinator = new URL('./coordinator.mjs', import.meta.url).href
@@ -23,7 +24,7 @@ function change(directory, patch) { fs.writeFileSync(join(directory, 'fixture.js
 function state(directory) { return JSON.parse(fs.readFileSync(join(directory, 'state.json'), 'utf8')) }
 function execute(directory, operation = 'continueRelease', code = '', repair = false) {
   const result = spawnSync('sh', ['-ec', 'exec 9<"$TEST_DIRECTORY";flock -n -x 9;exec node --input-type=module -e "$TEST_CODE"'], {
-    encoding: 'utf8', timeout: 20000, env: { PATH: process.env.PATH, TEST_DIRECTORY: directory, TEST_CODE: `
+    encoding: 'utf8', timeout: read(directory).database?.docker ? 90000 : 20000, env: { PATH: process.env.PATH, TEST_DIRECTORY: directory, TEST_CODE: `
       import fs from 'node:fs';
       import {fixtureFailure} from ${JSON.stringify(new URL('./release-test-diagnostics.mjs', import.meta.url).href)};
       import {releaseFailureDiagnostic} from ${JSON.stringify(new URL('./deploy-bundle.mjs', import.meta.url).href)};
@@ -33,9 +34,11 @@ function execute(directory, operation = 'continueRelease', code = '', repair = f
       import {FakeReleaseDriver} from ${JSON.stringify(support)};
       const directory=process.env.TEST_DIRECTORY;
       const driver=new FakeReleaseDriver(directory+'/fixture.json');
+      import {DockerCoordinator} from ${JSON.stringify(new URL('./coordinator-docker.mjs', import.meta.url).href)};
+      if (driver.read().database) (${postgresFixtureDriver})(driver, DockerCoordinator);
       const manifest=${JSON.stringify(manifest)};
       ${code}
-      try { await ${operation}(directory,manifest,'unused-bundle','unused-runtime',directory+'/backup',driver,${repair}) }
+      try { await ${operation}(directory,manifest,'unused-bundle','unused-runtime',directory+'/backup',driver,${JSON.stringify(repair)}) }
       catch(error) {process.stderr.write(releaseFailureDiagnostic(error.message) ?? fixtureFailure(error, '${operation}'));process.exitCode=1}
     ` },
   })
@@ -609,3 +612,263 @@ test('Elasticsearch rollback requires the current creation receipt even for an u
   assert.deepEqual(read(directory).containers.elasticsearch, item)
   assert.deepEqual(read(directory).searchVolumes, data.searchVolumes)
 }, 'public-fixture', searchCandidate))
+
+// Simulate the legacy PostgreSQL server and interrupt the real journal/guard path.
+// No daemon, SQL mutations or migration commands run in these tests.
+function postgresFixtureDriver(driver, Coordinator) {
+  driver.checkCatalogDatabase = () => driver.hit('catalog-logins')
+  driver.postgresEvidence = () => {
+    const { database } = driver.read()
+    return { cluster: '1234', database: '42', migrations: 'history', catalog: 'initial', products: 'unchanged',
+      roles: { security_sha256: 'roles' }, paused: true, busy: false, ...database }
+  }
+  driver.configurePreparedTransactions = () => {
+    const value = driver.read()
+    value.database.configured = '1'
+    driver.write(value)
+    driver.hit('configured')
+  }
+  const run = driver.backup.run
+  driver.backup.run = args => {
+    const value = driver.read(), pg = value.containers.postgres
+    if (args[0] === 'compose' && args.includes('catalog-maintenance')) {
+      driver.hit('catalog-maintenance')
+      if (args.at(-1) !== '--recover') throw Error('expected recovery mode')
+      driver.hit('after-projection')
+      return ''
+    }
+    if (['stop', 'start'].includes(args[0]) && args.at(-1) === pg.Id) {
+      if (args[0] === 'stop') {
+        Object.assign(pg.State, { Status: 'exited', Running: false, FinishedAt: '2026-12-22T01:00:00Z' })
+      } else {
+        Object.assign(pg.State, { Status: 'running', Running: true, StartedAt: '2026-12-22T01:01:00Z' })
+        value.database.active = 1
+      }
+      driver.write(value)
+      driver.hit(args[0] + '-postgres')
+      return ''
+    }
+    return run(args)
+  }
+  // With the opt-in Compose fixture, only PostgreSQL is real. Keep all
+  // Docker mutations restricted to the ID created by this test.
+  const project = driver.read().database.docker
+  if (project) {
+    const db = driver.backup, id = db.config.postgres_container
+    db.config.project = project
+    const real = new Coordinator(db.config)
+    const pg = real.backup.inspect(id)
+    if (!/^pizza-repair-[a-f0-9]+$/.test(project) || pg.Config.Labels['com.docker.compose.project'] !== project ||
+      pg.Config.Labels['com.docker.compose.service'] !== 'postgres') throw Error('foreign fixture')
+    const inspect = db.inspect, mock = db.run
+    db.inspect = key => {
+      if (key === id) return real.backup.inspect(id)
+      const item = inspect(key)
+      item.Config.Labels['com.docker.compose.project'] = project
+      item.NetworkSettings.Networks = pg.NetworkSettings.Networks
+      return item
+    }
+    db.run = args => ['start','stop'].includes(args[0]) && args.at(-1) === id ? real.backup.run(args) : mock(args)
+    driver.postgresEvidence = () => real.postgresEvidence()
+    driver.configurePreparedTransactions = () => real.configurePreparedTransactions()
+    // This fixture starts from an already completed migration on a legacy server.
+    if (driver.read().containers['catalog-worker']) driver.checkCatalogDatabase = model => real.checkCatalogDatabase(model)
+  }
+  const link = fs.linkSync
+  fs.linkSync = (from, to) => {
+    link(from, to)
+    if (to.includes('/postgres-repair-')) driver.hit(to.split('/').at(-1))
+  }
+}
+
+function postgresFixture(run, pg) {
+  return fixture(directory => {
+    change(directory, { fail: 'catalog-maintenance' })
+    const attempt = execute(directory)
+    assert.equal(attempt.status, 1)
+    assert.equal(state(directory).operation.phase, 'starting', attempt.stderr)
+    change(directory, { fail: null })
+    const launch = join(directory, 'launch-' + identity(manifest) + '-' + (state(directory).revision - 3))
+    assert.ok(fs.existsSync(join(launch, 'created-catalog-worker.json')))
+    return run(directory, launch)
+  }, 'public-fixture', directory => {
+    const value = searchCandidate(directory)
+    value.compose.services.postgres.command = ['postgres', '-c', 'max_prepared_transactions=1']
+    value.database = { active: 0, configured: null }
+    value.containers.postgres.State.StartedAt = '2026-12-01T01:00:00Z'
+    if (pg) {
+      const project = pg.Config.Labels['com.docker.compose.project']
+      value.database.docker = value.compose.name = project
+      value.containers.postgres = pg
+      fs.writeFileSync(join(directory, 'state.json'), JSON.stringify({ ...baseline, project }))
+      const old = join(directory, 'launch-' + identity(baseline.current) + '-5')
+      for (const file of ['plan.json', 'release-succeeded.json']) {
+        const path = join(old, file)
+        fs.writeFileSync(path, JSON.stringify({ ...JSON.parse(fs.readFileSync(path)), project }))
+      }
+    }
+    value.compose.postgresCredentials = { version: 1, source: { mode: 'legacy' }, target: {
+      mode: 'prepared', runtime_password: 'runtime-test', migrator_password: 'migration-test', catalog_worker_password: 'worker-test',
+    } }
+    value.compose.services.php.environment.ELASTICSEARCH_WRITE_ALIAS = 'products-write'
+    value.compose.services.php.environment.ELASTICSEARCH_HOST = 'http://elasticsearch:9200'
+    value.compose.services.php.environment.ELASTICSEARCH_PRODUCTS_INDEX = 'products-v1'
+    value.compose.services.elasticsearch.environment = { 'xpack.security.enabled': 'true', ELASTIC_PASSWORD: 'search-test' }
+    return value
+  })
+}
+
+const repairDatabase = directory => execute(directory, 'continueRelease', '', 'repair-postgres')
+for (const interruption of [null, 'postgres-repair-intent.json', 'configured', 'postgres-repair-configured.json',
+  'stop-postgres', 'postgres-repair-stopped.json', 'start-postgres', 'catalog-logins', 'postgres-repair-verified.json']) {
+  test('PostgreSQL repair resumes without replaying migration: ' + (interruption ?? 'normal'), () => postgresFixture((directory, launch) => {
+    const initial = state(directory), files = ['plan.json', 'compose.json', 'migration-completed.json']
+    const original = files.map(file => fs.readFileSync(join(launch, file)))
+    if (interruption) {
+      change(directory, { kill: interruption })
+      const killed = repairDatabase(directory)
+      assert.equal(killed.signal, 'SIGKILL', killed.stderr)
+      change(directory, { kill: null })
+      if (interruption !== 'postgres-repair-verified.json') assert.equal(execute(directory).status, 1)
+    }
+    for (let i = 0; i < 2; i++) {
+      const result = repairDatabase(directory)
+      assert.equal(result.status, 0, result.stderr)
+      assert.deepEqual(state(directory), initial)
+      assert.ok(!read(directory).containers.php.State.Running)
+    }
+    assert.deepEqual(files.map(file => fs.readFileSync(join(launch, file))), original)
+    const result = execute(directory)
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(state(directory).current, manifest)
+    assert.equal(repairDatabase(directory).status, 1)
+    assert.equal(execute(directory).status, 0)
+    const calls = read(directory).calls
+    for (const step of ['migration', 'configured', 'stop-postgres', 'start-postgres', 'start:php']) {
+      assert.equal(calls.filter(call => call === step).length, 1)
+    }
+  }))
+}
+
+test('PostgreSQL repair refuses state, plan and migration conflicts before configuration', () => postgresFixture((directory, launch) => {
+  for (const [path, patch] of [
+    [join(directory, 'state.json'), s => { s.operation.phase = 'verified' }],
+    [join(directory, 'state.json'), s => { s.revision = -1 }],
+    [join(launch, 'plan.json'), p => { p.initial_state.previous = baseline.current }],
+    [join(launch, 'migration-completed.json'), m => { m.id = 'foreign' }],
+  ]) {
+    const old = fs.readFileSync(path), data = JSON.parse(old)
+    patch(data)
+    fs.writeFileSync(path, JSON.stringify(data))
+    assert.equal(repairDatabase(directory).status, 1)
+    fs.writeFileSync(path, old)
+  }
+  assert.ok(!read(directory).calls.includes('configured'))
+}))
+
+test('PostgreSQL repair rejects substitutions, failed authentication, wrong setting and unrecorded restarts', () => postgresFixture((directory, launch) => {
+  change(directory, { kill: 'start-postgres' })
+  assert.equal(repairDatabase(directory).signal, 'SIGKILL')
+  const initial = read(directory)
+  for (const patch of [
+    v => { v.database.active = 0 }, v => { v.database.cluster = 'another' },
+    v => { v.database.roles = { security_sha256: 'different' } }, v => { v.database.migrations = 'different' },
+    v => { v.database.products = 'different' }, v => { v.database.catalog = 'different' }, v => { v.containers.postgres.Id = 'f'.repeat(64) },
+    v => { v.containers.postgres.Mounts = [{ Name: 'foreign' }] }, v => { v.fail = 'catalog-logins' },
+  ]) {
+    const value = structuredClone(initial)
+    patch(value)
+    change(directory, { ...value, kill: null })
+    assert.equal(repairDatabase(directory).status, 1)
+    assert.ok(!fs.existsSync(join(launch, 'postgres-repair-verified.json')))
+    assert.ok(!read(directory).containers.php.State.Running)
+  }
+  change(directory, { ...initial, kill: null })
+  assert.equal(repairDatabase(directory).status, 0)
+  const value = read(directory)
+  value.containers.postgres.State.StartedAt = '2026-12-22T01:02:00Z'
+  change(directory, value)
+  assert.equal(execute(directory).status, 1)
+  assert.equal(repairDatabase(directory).status, 1)
+  assert.ok(!read(directory).containers.php.State.Running)
+}))
+
+test('interruption after catalog cutover resumes with --recover and no second migration', () => postgresFixture((directory, launch) => {
+  assert.equal(repairDatabase(directory).status, 0)
+  change(directory, { kill: 'after-projection' })
+  assert.equal(execute(directory).signal, 'SIGKILL')
+  const value = read(directory)
+  value.database.paused = false
+  value.database.catalog = 'published'
+  change(directory, { database: value.database, kill: null })
+  assert.equal(execute(directory).status, 0)
+  assert.equal(read(directory).calls.filter(call => call === 'migration').length, 1)
+  assert.equal(state(directory).operation, null)
+  assert.ok(fs.existsSync(join(launch, 'release-succeeded.json')))
+}))
+
+test('Compose PostgreSQL 15 repairs the original cluster and continues with simulated application services',
+  { skip: process.env.PIZZA_REPAIR_DOCKER !== '1', timeout: 240000 }, async t => {
+    const dir = fs.mkdtempSync(join(tmpdir(), 'pizza-pg-repair-'))
+    const project = 'pizza-repair-' + Buffer.from(dir).toString('hex')
+    const data = join(dir, 'data')
+    fs.mkdirSync(data, { mode: 0o700 })
+    const model = { services: { postgres: {
+      image: 'postgres:15-alpine', user: process.getuid() + ':' + process.getgid(),
+      environment: { POSTGRES_DB: 'pizza', POSTGRES_USER: 'pizza', POSTGRES_PASSWORD: 'public-fixture',
+        POSTGRES_INITDB_ARGS: '--auth-host=scram-sha-256' },
+      volumes: [data + ':/var/lib/postgresql/data'],
+      healthcheck: { test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'pizza'], interval: '1s', retries: 20 },
+    } }, networks: { default: { internal: true } } }
+    const file = join(dir, 'compose.json')
+    fs.writeFileSync(file, JSON.stringify(model))
+    const docker = new DockerBackup({ project })
+    const compose = args => docker.run(['compose', '-p', project, '-f', file, ...args])
+    t.after(() => {
+      compose(['down'])
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+    compose(['up', '--wait', '--pull', 'never', '--wait-timeout', '45'])
+    const pg = docker.inspect(compose(['ps', '-q', 'postgres']))
+    assert.equal(pg.Config.Labels['com.docker.compose.project'], project)
+    const db = new DockerCoordinator({ project, postgres_container: pg.Id })
+    // Disposable schema representing the already migrated application, no provisioner or Artisan.
+    db.backup.pg(`exec psql -Xqw -U pizza -d pizza -v ON_ERROR_STOP=1 <<'SQL'
+CREATE ROLE pizza_db_owner NOLOGIN;
+CREATE ROLE pizza_trigger_writer NOLOGIN;
+CREATE ROLE pizza_schema_owner NOLOGIN;
+CREATE ROLE pizza_migrator LOGIN NOINHERIT PASSWORD 'migration-test';
+CREATE ROLE pizza_runtime LOGIN PASSWORD 'runtime-test';
+CREATE ROLE pizza_catalog_worker LOGIN PASSWORD 'worker-test';
+GRANT pizza_schema_owner TO pizza_migrator;
+CREATE FUNCTION public.catalog_product_changed() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS 'BEGIN RETURN NEW; END';
+ALTER FUNCTION public.catalog_product_changed() OWNER TO pizza_trigger_writer;
+CREATE TABLE public.migrations(id int PRIMARY KEY);
+INSERT INTO public.migrations VALUES (1);
+CREATE TABLE public.products(id int PRIMARY KEY);
+INSERT INTO public.products VALUES (42);
+CREATE TABLE public.catalog_search_control(id int PRIMARY KEY, phase text, paused bool);
+INSERT INTO public.catalog_search_control VALUES (1, 'initialize', true);
+SQL`)
+    const before = db.postgresEvidence()
+    assert.equal(before.active, 0)
+    await postgresFixture((directory, launch) => {
+      const model = read(directory).compose
+      const diagnostic = 'Production release failed [coordinator] stage=compose-check reason=CATALOG_PREPARED_TRANSACTIONS_DISABLED'
+      assert.throws(() => atReleaseStage('compose-check', () => db.checkCatalogDatabase(model)), { message: diagnostic })
+      assert.equal(releaseFailureDiagnostic(diagnostic), diagnostic)
+      const result = repairDatabase(directory)
+      assert.equal(result.status, 0, result.stderr)
+      const restarted = docker.inspect(pg.Id)
+      assert.notEqual(restarted.State.StartedAt, pg.State.StartedAt)
+      assert.deepEqual(restarted.Mounts, pg.Mounts)
+      assert.deepEqual(db.postgresEvidence(), { ...before, active: 1, configured: '1' })
+      assert.equal(state(directory).operation.phase, 'starting')
+      const completed = execute(directory)
+      assert.equal(completed.status, 0, completed.stderr)
+      assert.equal(state(directory).operation, null)
+      assert.deepEqual(state(directory).current, manifest)
+      assert.equal(read(directory).calls.filter(call => call === 'migration').length, 1)
+      assert.ok(fs.existsSync(join(launch, 'release-succeeded.json')))
+    }, pg)
+  })

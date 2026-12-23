@@ -267,6 +267,73 @@ bundle/.env и загружает runtime.env через `--env-file`; пере�
 container environment, поэтому отдельный `app/.env` в production не нужен.
 Не хранить production-секреты в отслеживаемом корневом `.env`.
 
+### Первый переход с v1.0.22 на PostgreSQL-роли каталога
+
+Для нового manifest на сервере нужен отдельный приватный файл
+`/srv/pizza/shared/runtime.env.<identity(manifest)>.postgres.json`.
+Берите manifest из артефакта `release-manifest` соответствующего pipeline.
+Вычисляйте идентификатор функцией `identity` из `state.mjs` этого релиза.
+Хеш Git, номер pipeline и идентификатор предыдущего candidate для имени не подходят.
+Пример структуры находится в репозитории в `docker/release/postgresql/examples/legacy-to-prepared.json`.
+Этот пример и реальные пароли не входят в bundle.
+
+1. До изменения БД подтвердите, что работает именно исходный релиз, state в idle,
+   журналы не требуют восстановления и есть проверенная резервная копия данных,
+   ролей и закрытой конфигурации. Согласуйте окно обслуживания. Подготовка
+   меняет владельцев БД, схемы и таблиц и отзывает права PUBLIC. Обычный rollback
+   приложения эти изменения не отменяет.
+2. Остановите конкурирующие задания деплоя на время подготовки. Удерживайте
+   ту же блокировку каталога state, что и release.sh, от проверки state до конца
+   verify. Используйте проверенный код нового коммита, psql 15 и защищённое
+   окружение оператора с PGHOST, PGPORT, PGDATABASE, PGUSER и PGPASSWORD.
+   Проверьте адрес кластера и имя прикладной БД, а также доступ по паролю SCRAM.
+   Не публикуйте порт PostgreSQL наружу. Не включайте трассировку команд.
+3. Для исходного legacy оставьте DB_USERNAME и DB_PASSWORD без изменений.
+   Создайте контракт версии 1 с source.mode=legacy и target.mode=prepared.
+   Для первой подготовки создайте три независимых значения через
+   `randomBytes(32).toString('hex')` для runtime_password, migrator_password
+   и catalog_worker_password. Публикуйте приватно с правами 0600 владельца deploy
+   в каталоге 0700, например функцией savePlan из backup-format.mjs с эксклюзивной
+   публикацией. Не выводите JSON. Сохраните защищённую копию до изменения БД.
+   Если роли уже подготовлены, возьмите исходные пароли из защищённого хранилища.
+   Не придумывайте им замену и не перезаписывайте существующий файл.
+4. Выполните из корня проверенного bundle сначала
+   `node docker/release/postgresql-provision.mjs prepare /srv/pizza/shared/runtime.env release.json`,
+   затем `node docker/release/postgresql-provision.mjs verify /srv/pizza/shared/runtime.env release.json`.
+   Проверьте успешный выход обеих команд и доступ текущего релиза. При любой
+   ошибке остановитесь. Не создавайте роли вручную. Освободите блокировку.
+5. deploy-production запускается автоматически после публикации. Если подготовка
+   не успела завершиться, убедитесь, что bundle доставлен и state по-прежнему idle.
+   После подготовки повторите только deploy-production того же pipeline.
+   Не используйте старый bundle v1.2.1. Для нового pipeline потребуется новое имя
+   companion-файла с теми же паролями. После успешного prepared используйте
+   source.mode=prepared. Переключение на split проводите отдельным релизом
+   по примеру prepared-to-split.json. Сохраните прежние контракты для recovery.
+
+### Первое обновление с Elasticsearch
+
+Свежий runtime уже содержит `ELASTICSEARCH_PASSWORD`. При первом обновлении
+старой установки `backup` и `prepare-backup` под блокировкой state автоматически
+добавляют отсутствующий пароль или заполняют единственную пустую запись.
+До публикации файла координатор проверяет сохранённую модель текущего релиза,
+контейнеры, тома и итоговую конфигурацию Compose. Нужны приватный каталог
+владельца deploy и обычный файл 0600. Запись выполняется до фазы `prepared`.
+Если последующий шаг завершился ошибкой, сохраните обновлённый runtime для повтора.
+
+`check` только проверяет конфигурацию, поэтому до обновления он может сообщить
+об ошибке. Повтор операции, rollback и recovery не создают новый пароль.
+При наличии существующих данных Elasticsearch и утраченном пароле остановитесь
+и восстановите исходный секрет из защищённой копии. Не удаляйте том и не
+запускайте повторную инициализацию. Храните актуальную приватную копию runtime
+отдельно от release bundle и резервной копии данных.
+
+Bootstrap-пароль получает Elasticsearch. Для создания отдельных пользователей
+PHP, catalog-worker и catalog-maintenance нужен PostgreSQL-контракт candidate
+с целевым режимом `prepared` или `split`. Обновление runtime этот контракт
+не создаёт. Проверьте его до релиза с поиском по каталогу.
+
+### MinIO
+
 Для существующего `runtime.env`, созданного до выделения MinIO application identity,
 после установки отдельно проверенного `create-runtime.mjs` дополнить файл без вывода
 значений:
@@ -1109,6 +1176,127 @@ MinIO проверяется тем же локальным image ID
 с запуском отдельного сервера и чтением сохранённых версий по S3 API. Это не проверка
 переноса в другую MinIO-версию/topology. Поздний отказ запуска/rollback может оставить
 часть готовых сервисов работающей; операция не транзакционна.
+
+## Продолжение v1.2.2 при max_prepared_transactions=0
+
+Порядок предназначен для остановки в `starting` после успешной миграции и создания
+catalog-worker, до проекции каталога и запуска прикладных контейнеров. Применять
+только после согласования окна, перезапуска PostgreSQL и продолжения deployment.
+Запретить параллельные Retry, прямые Docker-команды и внешние подключения к БД
+до конца проверки. Сохранить исходный контракт и проверенный backup. Дамп ролей
+не содержит паролей. Отсутствие копии контракта в prepared-20261222T114128Z
+остаётся риском при потере основного файла. Процедура читает основной контракт,
+не создаёт копий и не вызывает provisioner.
+
+### Подготовка проверенного комплекта
+
+Выполнять из корня локальной рабочей копии в Bash после ревью и тестов.
+Исходные зависимости берутся из Git-объекта релиза. Четыре файла продолжения
+берутся из проверенного итогового коммита HEAD. Локальный временный каталог содержит
+только код. На сервере создаётся отдельный закрытый каталог. Исходные
+`releases`, `deploy-tools` и `shared` не заменяются. Не повторять установку
+поверх существующего комплекта. Для повтора операции использовать тот же комплект.
+
+```bash
+set -euo pipefail
+umask 077
+sha=650481533eb197a5845afeda36153f06d539ac01
+test "$(git rev-parse 'v1.2.2^{commit}')" = "$sha"
+work=$(mktemp -d)
+mkdir "$work/tools"
+node --input-type=module -e 'import {bundleFiles} from "./docker/release/deploy-bundle.mjs"; for (const f of bundleFiles) if (/^docker\/release\/[^/]+\.(mjs|php|sh)$/.test(f)) console.log(f)' |
+while IFS= read -r f; do
+  git show "$sha:$f" > "$work/tools/${f##*/}"
+done
+for f in release.sh release-run.mjs release-runtime.mjs coordinator-docker.mjs; do
+  git show "HEAD:docker/release/$f" > "$work/tools/$f"
+done
+(cd "$work/tools" && sh -n release.sh && node --input-type=module -e 'await import("./release-run.mjs")' && sha256sum * > SHA256SUMS)
+tar -C "$work/tools" -cf "$work/tools.tar" .
+sum=$(sha256sum "$work/tools.tar" | cut -d' ' -f1)
+ssh -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -i "$HOME/.ssh/pizza_backend_deploy" deploy@tsimib20.fvds.ru \
+  "set -eu; umask 077; cd /srv/pizza; mkdir -m 700 repair-v1.2.2-3232702736; cd repair-v1.2.2-3232702736; cat > tools.tar; echo '$sum  tools.tar' | sha256sum -c -; tar -xf tools.tar; sha256sum --quiet -c SHA256SUMS" < "$work/tools.tar"
+```
+
+### Проверка исходного состояния на VPS
+
+Команды ниже запускать как deploy в Bash. Сохранить переменные на время операции.
+При новом сеансе восстановить переменные и проверить status. Проверка ревизии 137
+ниже относится только к ремонту в starting. stop/start выполняет только `repair-postgres`.
+Проверить identity кандидата, принадлежность операции, исходный SHA и ревизию.
+
+```bash
+set -euo pipefail
+umask 077
+T=/srv/pizza/repair-v1.2.2-3232702736
+B=/srv/pizza/releases/v1.2.2-3232702736
+S=/srv/pizza/shared
+ID=14b99fc15fb0a6cafa1908d19e16e33a11ce4e551cce84f1123b5e9099f1b778
+J="$S/state/launch-$ID-134"
+args=("$S/state" "$B/release.json" "$B" "$S/runtime.env" "$S/backup-settings.json" "$S/backups")
+cd "$T"
+sha256sum --quiet -c SHA256SUMS
+sh release.sh status "$S/state"
+node --input-type=module - "$S/state" "$B/release.json" "$ID" <<'NODE'
+import {readState, identity} from './state.mjs'
+import {readJson} from './backup-format.mjs'
+const [dir,path,id] = process.argv.slice(2)
+const state = readState(dir)
+if (state.project !== 'pizza' || state.revision !== 137 || state.operation?.phase !== 'starting' ||
+    state.current.git_sha !== '05175dcbeb08af082f406d9c180ef92be367ef72' ||
+    identity(state.operation.manifest) !== id || identity(readJson(path)) !== id) process.exit(1)
+NODE
+```
+
+### Ремонт под блокировкой
+
+```bash
+sh release.sh repair-postgres "${args[@]}"
+sh release.sh status "$S/state"
+test -f "$J/postgres-repair-verified.json"
+```
+
+Команда сверяет сохранённый план, Compose, образы, backup и migration receipt.
+В журнале launch она фиксирует намерение, сохранённую настройку, чистую остановку
+и результат проверки нового запуска. Единственная запись настройки БД —
+`ALTER SYSTEM SET max_prepared_transactions = 1` в postgresql.auto.conf того же
+кластера. После штатной остановки без принудительного SIGKILL запускается тот же
+ID контейнера. Ожидаются health, фактическая единица, тот же кластер, БД, роли,
+права, миграции, данные товаров, состояние каталога и три успешных входа.
+Ожидаемый результат — `postgres_repair_verified`, по-прежнему `starting`, 137.
+После обрыва проверить lock/status и повторить этот блок с исходными аргументами.
+При конфликте, смене контейнера, повторном незапланированном рестарте или
+отказе проверки остановиться. Не править план, StartedAt, state или receipts.
+
+### Продолжение и проверка
+
+Только после подтверждения ремонта и согласования запуска приложения.
+При обрыве продолжения повторять `continue` тем же комплектом, сверив status
+и identity. Разрешены исходная операция в starting/verified либо уже
+зафиксированный current этого же кандидата. В последнем случае повтор проверяет
+здоровье и завершает выдачу квитанции. Не повторять ремонт после запуска каталога.
+Для этой операции каталог начинается с initialize и paused. Перед проекцией
+фиксируется catalog-projection-intent. Штатный catalog:search-reindex --recover
+подтверждает уже опубликованное поколение при обрыве до catalog-projected.
+После переключения ветки сохранить теги v1.2.1 и v1.2.2 на прежних SHA.
+Не заменять manifest, pipeline, digest образов или release directory новым HEAD.
+
+```bash
+test -f "$J/postgres-repair-verified.json"
+sh release.sh continue "${args[@]}"
+sh release.sh status "$S/state"
+test -f "$J/release-succeeded.json"
+docker ps -a --filter label=com.docker.compose.project=pizza --format '{{.Names}} {{.Status}}'
+curl -fsS --max-time 15 -o /dev/null -w 'site %{http_code}\n' https://anyapizza.ru/
+curl -fsS --max-time 15 https://anyapizza.ru/api/products | node -e 'if (!Array.isArray(JSON.parse(require("fs").readFileSync(0,"utf8")).data)) process.exit(1)'
+```
+
+Подтвердить `release_succeeded`, `idle`, revision 139, current равный ID,
+previous равный исходному current, здоровые сервисы и HTTP 200 также извне.
+GitLab job автоматически не меняет статус. Retry опубликованного job загружает
+код из неизменяемого bundle, который не знает о записи перезапуска.
+Не запускать его для «озеленения» pipeline. Хранить проверенный комплект,
+исходные релизы, все журналы и резервные копии.
 
 ## Продолжение после повреждённого healthcheck Scheduler
 

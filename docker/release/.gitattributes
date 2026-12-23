@@ -1,2 +1,3 @@
 release.sh text eol=lf
 backup.sh text eol=lf
+deploy-server.sh text eol=lf

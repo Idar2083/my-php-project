@@ -171,6 +171,7 @@ test('release Compose removes builds/frontend and preserves production runtime c
     DB_CONNECTION: 'pgsql', DB_HOST: 'postgres', DB_PORT: '5432',
     DB_DATABASE: 'test', DB_USERNAME: 'test', DB_PASSWORD: 'public-test-only',
     REDIS_PASSWORD: 'public-test-only', RABBITMQ_USER: 'test', RABBITMQ_PASSWORD: 'public-test-only',
+    ELASTICSEARCH_PASSWORD: 'public-test-only',
     MINIO_ROOT_USER: 'test', MINIO_ROOT_PASSWORD: 'public-test-only', MINIO_APP_USER: 'app-test',
     MINIO_APP_PASSWORD: 'public-test-only-app', MINIO_BUCKET: 'reports',
     NGINX_PORT: '8080', PRODUCTS_CACHE_TTL: '3600', POSTGRES_PORT: '5432', REDIS_PORT: '6379',

@@ -1,3 +1,4 @@
+import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import App from '../src/App.vue'
@@ -162,7 +163,8 @@ describe('storefront navigation', () => {
     const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад', weight_g: null, volume_ml: 330 }
     vi.stubGlobal('fetch', vi.fn(async url => {
       if (url.endsWith('/me')) return reply({}, 401)
-      return reply(productPage([pizza, drink]))
+      const category = new URL(url, location.origin).searchParams.get('category')
+      return reply(productPage(category === 'drink' ? [drink] : [pizza, drink]))
     }))
     wrapper = mount(App)
     await flushPromises()
@@ -171,7 +173,7 @@ describe('storefront navigation', () => {
     const cards = wrapper.findAll('#store-menu .product-body')
     expect(cards[0].text()).toContain('Масса: 550 г')
     await wrapper.get('[aria-label="Категории"] button:nth-of-type(3)').trigger('click')
-    expect(wrapper.get('#store-menu .product-body').text()).toContain('Объём: 330 мл')
+    await vi.waitFor(() => expect(wrapper.get('#store-menu .product-body').text()).toContain('Объём: 330 мл'))
     expect(wrapper.get('#store-menu .product-body').text()).not.toContain('Масса:')
   })
 
@@ -182,15 +184,16 @@ describe('storefront navigation', () => {
     Object.defineProperty(document, 'scrollingElement', { configurable: true, value: scrolling })
     try {
       wrapper = mount(App, { attachTo: document.body })
-      await flushPromises()
-      await click('Каталог')
+      await wrapper.get('.shop-nav button:nth-of-type(2)').trigger('click')
       vi.stubGlobal('scrollY', 640)
-      await click('Корзина')
-      await click('Перейти в каталог')
+      await wrapper.get('.cart-link').trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === 'Перейти в каталог').trigger('click')
+      await nextTick()
       expect(scrolling.scrollTop).toBe(640)
 
-      await click('Главная')
+      await wrapper.get('.shop-nav button').trigger('click')
       await wrapper.get('.hero-cta').trigger('click')
+      await nextTick()
       expect(scrolling.scrollTop).toBe(0)
       expect(document.activeElement).toBe(wrapper.get('#store-menu h1').element)
     } finally {

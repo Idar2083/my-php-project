@@ -112,12 +112,12 @@ for (const failure of ['bad_exit', 'oom']) {
   test(`${failure} blocks subsequent writers and remains blocked on retry`, () => fixture(directory => {
     change(directory, { [failure]: 'report-scheduler' })
     assert.equal(execute(directory).status, 1)
-    assert.deepEqual(read(directory).stops, ['nginx', 'report-scheduler'])
+    assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker', 'report-scheduler'])
     assert.equal(read(directory, 'state.json').operation.phase, 'quiescing')
     const before = stateBytes(directory)
     assert.equal(execute(directory).status, 1)
     assert.equal(stateBytes(directory), before)
-    assert.deepEqual(read(directory).stops, ['nginx', 'report-scheduler'])
+    assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker', 'report-scheduler'])
   }))
 }
 
@@ -142,7 +142,7 @@ for (const failure of ['started_at', 'id', 'image', 'configuration', 'missing-pl
     change(directory, { fail: 'stop:report-scheduler' })
     assert.equal(execute(directory).status, 1)
     const data = read(directory)
-    if (['started_at', 'id', 'image'].includes(failure)) data.writers[1][failure] += 'changed'
+    if (['started_at', 'id', 'image'].includes(failure)) data.writers.find(writer => writer.service === 'report-scheduler')[failure] += 'changed'
     if (failure === 'configuration') data.configuration = 2
     change(directory, { ...data, fail: null })
     const plan = fs.readdirSync(directory).find(name => name.startsWith('quiesce-'))
@@ -154,7 +154,7 @@ for (const failure of ['started_at', 'id', 'image', 'configuration', 'missing-pl
     const before = stateBytes(directory)
     assert.equal(execute(directory).status, 1)
     assert.equal(stateBytes(directory), before)
-    assert.deepEqual(read(directory).stops, ['nginx'])
+    assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker'])
   }))
 }
 
@@ -367,7 +367,7 @@ test('SIGKILL after a successful stop resumes from the durable plan without stop
   const result = execute(directory, `const stop=driver.stop.bind(driver);driver.stop=(writer,...args)=>{stop(writer,...args);if(writer.service==='report-scheduler')process.kill(process.pid,'SIGKILL')};`)
   assert.notEqual(result.status, 0)
   assert.equal(read(directory, 'state.json').operation.phase, 'quiescing')
-  assert.deepEqual(read(directory).stops, ['nginx', 'report-scheduler'])
+  assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker', 'report-scheduler'])
   assert.equal(execute(directory).status, 0)
   assert.deepEqual(read(directory).stops, writerOrder)
 }))
@@ -389,7 +389,7 @@ test('changed backup settings on retry fail before additional stops', () => fixt
   assert.equal(execute(directory).status, 1)
   change(directory, { fail: null })
   assert.equal(execute(directory, 'driver.backup.config.reserve_bytes+=1;').status, 1)
-  assert.deepEqual(read(directory).stops, ['nginx'])
+  assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker'])
 }))
 
 test('invalid manifest references are rejected by Docker adapter before any pull', () => {

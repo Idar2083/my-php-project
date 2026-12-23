@@ -26,15 +26,17 @@ let networkAttached = false
 let ownsProject = false
 let failed = false
 const directory = mkdtempSync(join(tmpdir(), `${project}-`))
-const password = randomBytes(24).toString('hex')
+const migratorPassword = randomBytes(24).toString('hex')
+const workerPassword = randomBytes(24).toString('hex')
 const values = {
   COMPOSE_PROJECT_NAME: project, COMPOSE_PROFILES: '', NGINX_PORT: '80',
   APP_KEY: `base64:${randomBytes(32).toString('base64')}`,
   APP_URL: 'http://localhost', JWT_SECRET: randomBytes(32).toString('hex'),
-  POSTGRES_DB: 'stage122_test', POSTGRES_USER: 'stage122_test', POSTGRES_PASSWORD: password,
+  POSTGRES_DB: 'stage122_test', POSTGRES_USER: 'stage122_test', POSTGRES_PASSWORD: randomBytes(24).toString('hex'),
   DB_CONNECTION: 'pgsql', DB_HOST: 'postgres', DB_PORT: '5432',
-  DB_DATABASE: 'stage122_test', DB_USERNAME: 'stage122_test', DB_PASSWORD: password,
+  DB_DATABASE: 'stage122_test', DB_USERNAME: 'pizza_runtime', DB_PASSWORD: randomBytes(24).toString('hex'),
   REDIS_PASSWORD: randomBytes(24).toString('hex'),
+  ELASTICSEARCH_PASSWORD: randomBytes(24).toString('hex'),
   RABBITMQ_USER: 'stage122_test', RABBITMQ_PASSWORD: randomBytes(24).toString('hex'),
   MINIO_ROOT_USER: 'stage122_test', MINIO_ROOT_PASSWORD: randomBytes(24).toString('hex'),
   MINIO_APP_USER: 'stage122_app_test', MINIO_APP_PASSWORD: randomBytes(24).toString('hex'),
@@ -76,9 +78,9 @@ const composeArgs = [
   '--env-file', envFile,
   '-f', join(root, 'docker-compose.yml'), '-f', join(root, 'docker-compose.prod.yml'), '-f', override,
 ]
-function run(command, args, { capture = false, env = environment, timeout = 1200000 } = {}) {
+function run(command, args, { capture = false, input, env = environment, timeout = 1200000 } = {}) {
   const result = spawnSync(command, args, {
-    cwd: root, env, encoding: 'utf8', stdio: capture ? 'pipe' : 'inherit', timeout,
+    cwd: root, env, input, encoding: 'utf8', stdio: capture ? 'pipe' : [input === undefined ? 'inherit' : 'pipe', 'inherit', 'inherit'], timeout,
   })
   if (result.error) throw result.error
   if (result.status !== 0) {
@@ -88,6 +90,35 @@ function run(command, args, { capture = false, env = environment, timeout = 1200
 }
 const compose = (...args) => run('docker', [...composeArgs, ...args])
 const capture = (...args) => run('docker', [...composeArgs, ...args], { capture: true })
+
+// Use the release SQL inside the disposable PostgreSQL 15 container. The CI
+// Docker daemon cannot bind-mount files from the production-check container.
+function prepareDatabase() {
+  const postgres = capture('ps', '--quiet', 'postgres')
+  const files = ['docker/release/postgresql/prepare.sql', 'app/database/postgresql/table-access.sql',
+    'docker/release/postgresql/verify.sql']
+  const script = join(directory, 'provision.sql')
+  writeFileSync(script, files.map(file => readFileSync(join(root, file), 'utf8')).join('\n'))
+  run('docker', ['cp', script, postgres + ':/tmp/provision.sql'])
+  const body = readFileSync(join(root, 'app/database/postgresql/catalog-change-body.sql'), 'utf8').replaceAll('\r\n', '\n')
+  const psql = ['exec', '-T', 'postgres', 'psql', '-XqwAt', '-U', values.POSTGRES_USER, '-d', values.POSTGRES_DB,
+    '-v', 'ON_ERROR_STOP=1']
+  function provision(mode) {
+    // Only psql reads the three password confirmations, in prepare.sql order.
+    const input = mode === 'prepare'
+      ? [values.DB_PASSWORD, migratorPassword, workerPassword].map(value => (value + '\n').repeat(2)).join('') : ''
+    run('docker', [...composeArgs, ...psql, '-1', '-v', 'mode=' + mode, '-v', 'prepare=' + (mode === 'prepare'),
+      '-v', 'catalog_body=' + body, '-f', '/tmp/provision.sql'], { input })
+  }
+  provision('prepare')
+  // The production entrypoint caches configuration. Keep migration credentials
+  // in a one-off container, separate from the runtime PHP service.
+  run('docker', [...composeArgs, 'run', '--rm', '--no-deps', '-T', 'php', 'php', 'artisan', 'migrate', '--force'], {
+    env: { ...environment, DB_USERNAME: 'pizza_migrator', DB_PASSWORD: migratorPassword },
+  })
+  provision('verify')
+  assert.equal(capture(...psql, '-c', 'SELECT paused, phase FROM public.catalog_search_control WHERE id = 1'), 't|initialize')
+}
 
 console.log(`Isolated production check: ${project} (temporary configuration: ${directory})`)
 try {
@@ -122,7 +153,7 @@ try {
       assert.equal(config.services[service].image, reference)
     }
   }
-  for (const key of ['APP_KEY', 'JWT_SECRET', 'MINIO_APP_USER', 'MINIO_APP_PASSWORD']) {
+  for (const key of ['APP_KEY', 'JWT_SECRET', 'ELASTICSEARCH_PASSWORD', 'MINIO_APP_USER', 'MINIO_APP_PASSWORD']) {
     const missing = spawnSync('docker', [...composeArgs, 'config', '--quiet'], {
       cwd: root, env: { ...environment, [key]: '' }, encoding: 'utf8', timeout: 30000,
     })
@@ -130,6 +161,8 @@ try {
     assert.ok(missing.stderr.includes(key))
   }
   compose('build', 'php', 'nginx')
+  compose('up', '-d', '--no-build', '--wait', '--wait-timeout', '180', 'postgres')
+  prepareDatabase()
   startServices(
     () => compose('up', '-d', '--no-build', '--wait', '--wait-timeout', '180', 'php', 'nginx'),
     (...args) => run('docker', [...composeArgs, ...args], { capture: true, timeout: 10000 }),
@@ -187,8 +220,6 @@ try {
       exit(array_key_exists('telescope:prune', $kernel->all()) ? 1 : 0);
     `)
   }
-  // These migrations and fixtures can only reach this randomly named project's new PostgreSQL volume.
-  compose('exec', '-T', 'php', 'php', 'artisan', 'migrate', '--force')
   const fixture = JSON.parse(capture('exec', '-T', 'php', 'php', '-r', `
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
@@ -205,6 +236,8 @@ try {
     ]);
     echo json_encode(['token' => app('tymon.jwt.auth')->fromUser($user), 'email' => $user->email]);
   `))
+  assert.equal(capture('exec', '-T', 'postgres', 'psql', '-XAtqw', '-U', values.POSTGRES_USER, '-d', values.POSTGRES_DB,
+    '-c', 'SELECT count(*) FROM public.catalog_search_state WHERE revision = 1 AND NOT processed AND NOT tombstone'), '31')
   const address = containerNetwork ? 'nginx' : capture('port', 'nginx', '80')
   if (!containerNetwork) assert.match(address, /^127\.0\.0\.1:\d+$/)
   const testEnvironment = {
@@ -234,6 +267,7 @@ try {
   const runtimeLogs = `${phpLogs}\n${nginxLogs}`
   for (const secret of [
     values.APP_KEY, values.JWT_SECRET, values.DB_PASSWORD, values.REDIS_PASSWORD,
+    values.POSTGRES_PASSWORD, migratorPassword, workerPassword, values.ELASTICSEARCH_PASSWORD,
     values.RABBITMQ_PASSWORD, values.MINIO_ROOT_PASSWORD, values.MINIO_APP_PASSWORD, fixture.token,
   ]) {
     assert.ok(!runtimeLogs.includes(secret), 'Runtime logs contain a test secret')

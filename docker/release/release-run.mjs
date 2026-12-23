@@ -68,7 +68,9 @@ export function deploymentModel(configuration, source, images, operation) {
   return model
 }
 
-export function continueRelease(directory, manifest, bundle, runtime, backupRoot, driver, repairScheduler = false) {
+export function continueRelease(directory, manifest, bundle, runtime, backupRoot, driver, repair = false) {
+  const repairScheduler = repair === true || repair === 'repair-scheduler-healthcheck'
+  const repairPostgres = repair === 'repair-postgres'
   assertOperationLock(directory)
   privateDirectory(directory); privateDirectory(backupRoot)
   let state = readState(directory)
@@ -80,6 +82,7 @@ export function continueRelease(directory, manifest, bundle, runtime, backupRoot
   const revision = committed ? state.revision - 5 : state.revision - offsets[state.operation.phase]
   const folder = join(directory, `launch-${identity(manifest)}-${revision}`)
   const planFile = join(folder, 'plan.json')
+  if (repairPostgres) ensure(state.operation?.phase === 'starting' && fs.existsSync(planFile), 'POSTGRES_REPAIR_NOT_APPLICABLE')
   if (repairScheduler) ensure(fs.existsSync(planFile) &&
     (state.operation?.phase === 'starting' || state.operation?.phase === 'verified' || committed), 'SCHEDULER_REPAIR_NOT_APPLICABLE')
   const configuration = driver.check(state, manifest, bundle, runtime)
@@ -133,6 +136,22 @@ export function continueRelease(directory, manifest, bundle, runtime, backupRoot
     persist(directory, state, next, phase === 'migrating' ? { backup: plan.backup_path } : {})
     state = next
   }
+  if (repairPostgres || launch.hasPostgresRepair()) {
+    let expected = plan.initial_state
+    for (const phase of ['migrating', 'migrated', 'starting', 'verified', 'committed']) {
+      if (expected.revision === state.revision) break
+      expected = advance(expected, manifest, phase)
+    }
+    ensure(isDeepStrictEqual(expected, state) && plan.bundle === bundle && binding === plan.configuration_sha256 &&
+      plan.initial_state.operation.configuration_sha256 === binding && !launch.schedulerRepair, 'RELEASE_PLAN_CONFLICT')
+    const guarded = launch.guard
+    launch.guard = () => {
+      ensure(isDeepStrictEqual(readState(directory), state) && isDeepStrictEqual(readJson(planFile), plan), 'RELEASE_PLAN_CONFLICT')
+      return guarded()
+    }
+    launch.checkPostgresRepair(configuration, repairPostgres)
+    if (repairPostgres) return state
+  }
   if (repairScheduler && state.operation?.phase === 'starting') launch.repairSchedulerHealthcheck()
   launch.guard()
   if (!committed) {
@@ -157,13 +176,15 @@ export function continueRelease(directory, manifest, bundle, runtime, backupRoot
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const [command, directory, manifestPath, bundle, runtime, settingsPath, backupRoot, ...extra] = process.argv.slice(2)
-    ensure(['continue', 'repair-scheduler-healthcheck'].includes(command) && backupRoot && !extra.length)
+    ensure(['continue', 'repair-scheduler-healthcheck', 'repair-postgres'].includes(command) && backupRoot && !extra.length)
     const manifest = validateManifest(readJson(manifestPath))
     const driver = new DockerCoordinator(config(readJson(settingsPath)))
-    continueRelease(resolve(directory), manifest, resolve(bundle), resolve(runtime), resolve(backupRoot), driver, command === 'repair-scheduler-healthcheck')
-    console.log(JSON.stringify({ event: 'release_succeeded', release_id: identity(manifest) }))
+    continueRelease(resolve(directory), manifest, resolve(bundle), resolve(runtime), resolve(backupRoot), driver, command)
+    console.log(JSON.stringify({ event: command === 'repair-postgres' ? 'postgres_repair_verified' : 'release_succeeded', release_id: identity(manifest) }))
   } catch (error) {
-    const repairErrors = ['SCHEDULER_REPAIR_NOT_APPLICABLE', 'SCHEDULER_REPAIR_INGRESS_ACTIVE',
+    const repairErrors = ['POSTGRES_REPAIR_NOT_APPLICABLE', 'POSTGRES_REPAIR_CONFLICT', 'POSTGRES_REPAIR_REQUIRED',
+      'POSTGRES_REPAIR_DATABASE_CHANGED', 'POSTGRES_REPAIR_SETTING', 'CATALOG_POSTGRES_UNVERIFIED',
+      'SCHEDULER_REPAIR_NOT_APPLICABLE', 'SCHEDULER_REPAIR_INGRESS_ACTIVE',
       'SCHEDULER_REPAIR_INTENT_CHANGED', 'SCHEDULER_REPAIR_SOURCE_CHANGED', 'SCHEDULER_REPAIR_STOP_FAILED',
       'SCHEDULER_REPAIR_MODEL_CHANGED', 'SCHEDULER_REPAIR_CONTAINER_CHANGED', 'SCHEDULER_REPAIR_EXPLICIT_RESUME_REQUIRED']
     if (repairErrors.includes(error?.message)) process.stderr.write(error.message + '\n')

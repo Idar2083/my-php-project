@@ -1,4 +1,4 @@
-import { expectedSearch, retainedModel, planSearch } from './search-infrastructure.mjs'
+import { checkCatalogPrerequisites, expectedSearch, retainedModel, planSearch, prepareSearchRuntime } from './search-infrastructure.mjs'
 import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
@@ -34,7 +34,17 @@ function prepare(directory, manifest, bundle, runtime, backupRoot, driver, inclu
   ensure(driver.backup.config.project === state.project, 'BACKUP_PROJECT_MISMATCH')
   ensure(!state.operation || ['prepared', 'images_ready', 'quiescing', 'quiesced', ...(includeBackup ? ['backup_ready'] : [])].includes(state.operation.phase), 'UNSUPPORTED_RELEASE_PHASE')
   const next = begin(state, manifest)
-  const configuration = atReleaseStage('compose-check', () => driver.check(state, manifest, bundle, runtime))
+  const configuration = atReleaseStage('compose-check', () => {
+    let model
+    try { model = driver.check(state, manifest, bundle, runtime) } catch (error) {
+      // Only a new upgrade under the operation lock may extend a legacy runtime.
+      if (error.message !== 'MISSING_ELASTICSEARCH_PASSWORD' || !state.current || state.operation || !next.operation) throw error
+      prepareSearchRuntime(directory, state, manifest, bundle, runtime, driver)
+      return driver.check(state, manifest, bundle, runtime)
+    }
+    if (!state.operation && next.operation) checkCatalogPrerequisites(model, driver)
+    return model
+  })
   // An already committed release is never quiesced again by a retry.
   if (!next.operation) return state
   const binding = configurationHash(configuration, driver.backup.config, backupRoot)

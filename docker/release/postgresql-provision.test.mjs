@@ -80,6 +80,7 @@ for (const scenario of ['fresh', 'existing']) {
     }
     run('prepare')
     if (scenario === 'fresh') assert.throws(() => run('verify'), /incomplete application schema/)
+    else run('verify') // Operator gate before the first catalog migration on v1.0.22.
     const snapshot = () => sql("SELECT string_agg(rolpassword,',' ORDER BY rolname) FROM pg_authid WHERE rolname IN ('pizza_migrator','pizza_runtime','pizza_catalog_worker')")
     const verifiers = snapshot()
     run('prepare')

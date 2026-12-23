@@ -455,7 +455,7 @@ test('check validates the real three-file Compose bundle without a daemon or loc
     const values = {
       APP_URL: 'https://pizza.example.test', APP_KEY: 'public-test', JWT_SECRET: 'public-test', POSTGRES_DB: 'test', POSTGRES_USER: 'test',
       POSTGRES_PASSWORD: 'public-test', DB_CONNECTION: 'pgsql', DB_HOST: 'postgres', DB_PORT: '5432',
-      DB_DATABASE: 'test', DB_USERNAME: 'test', DB_PASSWORD: 'public-test', REDIS_PASSWORD: 'public-test',
+      DB_DATABASE: 'test', DB_USERNAME: 'test', DB_PASSWORD: 'public-test', REDIS_PASSWORD: 'public-test', ELASTICSEARCH_PASSWORD: 'public-test',
       RABBITMQ_USER: 'test', RABBITMQ_PASSWORD: 'public-test', MINIO_ROOT_USER: 'test',
       MINIO_ROOT_PASSWORD: 'public-test', MINIO_APP_USER: 'app-test', MINIO_APP_PASSWORD: 'public-test-app',
       MINIO_BUCKET: 'reports', NGINX_PORT: '8080', PRODUCTS_CACHE_TTL: '3600',
