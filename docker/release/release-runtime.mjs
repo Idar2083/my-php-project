@@ -419,9 +419,14 @@ export class ReleaseRuntime {
     this.migrationCompleted()
     this.healthy([...infrastructureServices, ...applicationServices, ...(this.guard()['catalog-worker'] ? ['catalog-worker'] : []), ...(this.plan.search || this.plan.source?.elasticsearch ? [search] : [])])
     this.dependencies()
-    const nginx = this.guard().nginx
-    const body = this.driver.backup.run(['exec', nginx.Id, 'wget', '-q', '-O', '-', '--header=Accept: application/json', 'http://127.0.0.1/api/products'])
-    ensure(Array.isArray(JSON.parse(body).data), 'RELEASE_API_UNHEALTHY')
+    const services = this.guard()
+    // An empty query only exercises SQL. A nonempty query also checks the
+    // active alias and reader permissions, even when the catalog is empty.
+    for (const query of services['catalog-worker'] ? ['', '?q=pizza'] : ['']) {
+      const body = this.driver.backup.run(['exec', services.nginx.Id, 'wget', '-q', '-O', '-',
+        '--header=Accept: application/json', 'http://127.0.0.1/api/products' + query], { timeout: 30000 })
+      ensure(Array.isArray(JSON.parse(body).data), 'RELEASE_API_UNHEALTHY')
+    }
     this.guard()
   }
 }

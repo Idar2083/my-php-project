@@ -744,6 +744,8 @@ for (const interruption of [null, 'postgres-repair-intent.json', 'configured', '
     assert.equal(repairDatabase(directory).status, 1)
     assert.equal(execute(directory).status, 0)
     const calls = read(directory).calls
+    assert.ok(calls.indexOf('search-api') > calls.indexOf('api'))
+    assert.ok(calls.indexOf('search-api') < calls.indexOf('cleanup'))
     for (const step of ['migration', 'configured', 'stop-postgres', 'start-postgres', 'start:php']) {
       assert.equal(calls.filter(call => call === step).length, 1)
     }

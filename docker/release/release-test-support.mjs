@@ -132,7 +132,7 @@ export class FakeReleaseDriver extends FakeCoordinator {
     if (args[0] === 'exec') {
       if (args.includes('rabbitmqctl')) { this.hit('queues');return JSON.stringify(value.queued ? [{ messages_ready: 1, messages_unacknowledged: 0 }] : []) }
       if (args.includes('-i')) { this.hit('dependencies');return '' }
-      if (args.includes('wget')) { this.hit('api');return JSON.stringify({ data: [] }) }
+      if (args.includes('wget')) { this.hit(args.at(-1).includes('?q=') ? 'search-api' : 'api');return JSON.stringify({ data: [] }) }
       this.hit('schema-status');return ''
     }
     if (args[0] === 'rm') {

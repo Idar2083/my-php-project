@@ -55,6 +55,14 @@ test('private first-install runtime passes the actual release validator and bind
   assert.notEqual(env.AWS_SECRET_ACCESS_KEY, model.services.minio.environment.MINIO_ROOT_PASSWORD)
   assert.equal(env.AWS_BUCKET, model.services['minio-init'].environment.MINIO_BUCKET)
   assert.ok(env.REDIS_PASSWORD === model.services.redis.environment.REDIS_PASSWORD)
+  for (const key of ['redis', 'rabbitmq']) {
+    const service = model.services[key]
+    const args = [...(service.command || []), ...service.healthcheck.test].join(' ')
+    assert.ok(!args.includes(key === 'redis' ? env.REDIS_PASSWORD : env.RABBITMQ_PASSWORD))
+  }
+  const probe = model.services.rabbitmq.healthcheck.test
+  assert.deepEqual(probe.slice(0, 3), ['CMD', 'su-exec', 'rabbitmq'])
+  assert.match(probe.at(-1), /test -s .*\.erlang\.cookie && exec rabbitmq-diagnostics -q check_running/)
   assert.ok(env.RABBITMQ_PASSWORD === model.services.rabbitmq.environment.RABBITMQ_DEFAULT_PASS)
   for (const service of Object.values(model.services)) {
     assert.ok(!service.build && !(service.volumes || []).some(mount => mount.type === 'bind'))
@@ -111,7 +119,8 @@ test('runtime preparation rejects unsafe permissions, symlinks and invalid ports
   assert.throws(() => createRuntime(directory))
   assert.equal(fs.existsSync(absent), false)
   fs.unlinkSync(runtime)
-  fs.writeFileSync(runtime, 'PRIVATE_CANARY=preserved\n', { mode: 0o644 })
+  fs.writeFileSync(runtime, 'PRIVATE_CANARY=preserved\n', { mode: 0o600 })
+  fs.chmodSync(runtime, 0o644) // Exercise unsafe permissions even with umask 077.
   assert.throws(() => createRuntime(directory))
   assert.ok(fs.readFileSync(runtime, 'utf8') === 'PRIVATE_CANARY=preserved\n')
   const cli = spawnSync(process.execPath, [new URL('./create-runtime.mjs', import.meta.url).pathname, directory], { encoding: 'utf8' })

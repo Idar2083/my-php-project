@@ -157,14 +157,20 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
     ports:
       - "127.0.0.1:${REDIS_PORT}:6379"
+    # Configure Redis on stdin so the password never becomes a process argument.
+    # Hex escapes preserve whitespace, quotes and backslashes in redis.conf.
     command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --requirepass
-      - "${REDIS_PASSWORD}"
+      - sh
+      - -ec
+      - |
+        set -o pipefail
+        encoded=$$(printf '%s' "$$REDIS_PASSWORD" | od -An -v -tx1 | tr -d ' \n' | sed 's/../\\x&/g')
+        exec docker-entrypoint.sh redis-server - <<EOF
+        appendonly yes
+        requirepass "$$encoded"
+        EOF
     healthcheck:
-      test: [ "CMD-SHELL", "redis-cli -a $${REDIS_PASSWORD} ping | grep PONG" ]
+      test: [ "CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG' ]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -181,7 +187,15 @@ services:
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
-      test: [ "CMD", "rabbitmq-diagnostics", "-q", "ping" ]
+      # Docker probes run as root even after the server drops privileges.
+      # Only the broker may initialize the shared Erlang cookie.
+      test:
+        - CMD
+        - su-exec
+        - rabbitmq
+        - sh
+        - -ec
+        - 'test -s /var/lib/rabbitmq/.erlang.cookie && exec rabbitmq-diagnostics -q check_running'
       interval: 5s
       timeout: 5s
       retries: 10

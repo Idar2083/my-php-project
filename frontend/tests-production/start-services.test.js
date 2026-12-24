@@ -44,9 +44,9 @@ if (a[0] === 'compose') {
     say('t|initialize');
   }
   if (a.includes('ps') && a.at(-1) === 'rabbitmq') { log('ps'); say('a'.repeat(64)); }
-  if (a.includes('logs') && a.at(-1) === 'rabbitmq') { log('logs'); say('BOOT FAILED broker-secret'); }
+  if (a.includes('logs') && a.at(-1) === 'rabbitmq') { log('logs'); say('BOOT FAILED broker-secret .erlang.cookie eacces cookie-secret'); }
   if (a.includes('up') && a.at(-1) === 'postgres') log('up-postgres');
-  if (a.includes('up') && a.at(-2) === 'php' && a.at(-1) === 'nginx') { log('up'); process.exitCode = 23; }
+  if (a.includes('up') && a.at(-1) === 'rabbitmq') { log('up'); process.exitCode = 23; }
   if (a.includes('down')) { log('down'); process.exitCode = 41; }
   if (a.includes('config')) {
     for (const key of ['APP_KEY', 'JWT_SECRET', 'ELASTICSEARCH_PASSWORD', 'MINIO_APP_USER', 'MINIO_APP_PASSWORD']) {
@@ -55,7 +55,7 @@ if (a[0] === 'compose') {
     if (a.includes('--format')) say(JSON.stringify({ services: {
       php: { user: 'www-data', build: { target: 'prod' } },
       nginx: { build: { target: 'prod' }, ports: [{ host_ip: '127.0.0.1' }] },
-      postgres: {}, redis: {}, rabbitmq: {}, minio: {},
+      elasticsearch: {}, postgres: {}, redis: {}, rabbitmq: {}, minio: {},
     } }));
   }
 }
@@ -69,9 +69,9 @@ if (a[0] === 'compose') {
     assert.equal(readFileSync(calls, 'utf8'), 'up-postgres\nps-postgres\nverify-postgres\nup\nps\ninspect\nlogs\ndown\n')
     assert.match(result.stderr, /"restartCount":2/)
     assert.match(result.stderr, /"exitCode":-1,"signals":\["timeout"\]/)
-    assert.match(result.stderr, /RabbitMQ log summary .*boot_failed/)
+    assert.match(result.stderr, /RabbitMQ log summary .*erlang_cookie.*boot_failed.*permission_denied/)
     assert.match(result.stderr, /cleanup failed after the original failure/)
-    assert.doesNotMatch(result.stderr + result.stdout, /probe-secret|broker-secret/)
+    assert.doesNotMatch(result.stderr + result.stdout, /probe-secret|broker-secret|cookie-secret/)
   } finally {
     rmSync(directory, { recursive: true })
   }

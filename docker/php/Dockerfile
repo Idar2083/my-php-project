@@ -127,6 +127,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends postgresql-client \
  && rm -rf /var/lib/apt/lists/*
 
+# Catalog concurrency tests use asynchronous pg_send_query alongside PDO.
+RUN docker-php-ext-install pgsql
+
 ENV APP_ENV=testing \
     APP_DEBUG=1 \
     COMPOSER_HOME=/tmp/composer

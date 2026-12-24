@@ -243,22 +243,7 @@ services:
     restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD for production}
-    command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --requirepass
-      - "${REDIS_PASSWORD:?Set REDIS_PASSWORD for production}"
     ports: !reset []
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep PONG"
-        ]
-      interval: 5s
-      timeout: 5s
-      retries: 5
 
   rabbitmq:
     environment:
