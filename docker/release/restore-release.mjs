@@ -1,15 +1,17 @@
+import { dataPath, expectedSearch, retainedModel } from './search-infrastructure.mjs'
 import fs from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { assertOperationLock, checkBackupCandidate, identity, persist, readState, recoveryTransition } from './state.mjs'
+import { containerEnvironment, renderedEnvironment, assertOperationLock, checkBackupCandidate, identity, persist, readState, recoveryTransition } from './state.mjs'
 import { configurationHash, jsonHash, privateDirectory, savePlan } from './coordinator.mjs'
 import { config, verifyBackup } from './backup.mjs'
 import { digest, ensure, readJson, verifyFiles } from './backup-format.mjs'
 import { recoverRelease } from './recovery.mjs'
-import { checkDatabase, deploymentModel } from './release-run.mjs'
+import { deploymentModel } from './release-run.mjs'
 import { applicationServices, descriptor, ReleaseRuntime } from './release-runtime.mjs'
 import { RestoreRuntime } from './restore-runtime.mjs'
+import { recoveryDatabase } from './postgres-backup.mjs'
 import { RestoreData } from './restore-data.mjs'
 import { DockerCoordinator } from './coordinator-docker.mjs'
 import { validate as validateManifest } from './manifest.mjs'
@@ -17,8 +19,8 @@ import { validate as validateManifest } from './manifest.mjs'
 function modelFor(configuration, source, images, operation, volumes) {
   const model = deploymentModel(configuration, source, images, operation)
   delete model.services['release-migration']
-  for (const name of ['postgres', 'minio']) model.services[name].labels = { ...model.services[name].labels, 'pizza.release-operation': operation }
-  for (const [name, target] of [['postgres', '/var/lib/postgresql/data'], ['minio', '/data']]) {
+  for (const name of ['postgres', 'minio', ...(volumes.elasticsearch ? ['elasticsearch'] : [])]) model.services[name].labels = { ...model.services[name].labels, 'pizza.release-operation': operation }
+  for (const [name, target] of [['postgres', '/var/lib/postgresql/data'], ['minio', '/data'], ...(volumes.elasticsearch ? [['elasticsearch', dataPath]] : [])]) {
     const mounts = model.services[name].volumes.filter(volume => volume.target === target && volume.type === 'volume')
     ensure(mounts.length === 1 && model.volumes[mounts[0].source], 'RESTORE_UNSUPPORTED_STORAGE')
     model.volumes[mounts[0].source] = { name: volumes[name], external: true }
@@ -52,11 +54,17 @@ export function restoreRelease(directory, manifest, bundle, runtime, backupRoot,
     ensure(recovery.mode === 'manual' && identity(recovery.initial_state.operation.manifest) === identity(manifest), 'RESTORE_PLAN_CONFLICT')
     const configuration = driver.check(state, state.current, sourceBundle, sourceRuntime)
     driver.images(state.current)
-    const inventory = new ReleaseRuntime(driver, folder, { project: state.project }).inventory()
+    const search = configuration.services.elasticsearch && expectedSearch(retainedModel(directory, state, state.current, driver))
+    ensure(!configuration.services.elasticsearch || search, 'RESTORE_SOURCE_MODEL_CHANGED')
+    const inventory = new ReleaseRuntime(driver, folder, { project: state.project, search }).inventory()
     ensure(!inventory['release-migration']?.State.Running, 'RESTORE_MIGRATION_STILL_RUNNING')
-    checkDatabase(configuration, inventory)
+    // Recovery already guarded the partially replaced application containers.
+    // Only the persistent PostgreSQL service must still match the retained release.
+    const observed = containerEnvironment(inventory.postgres)
+    const retained = renderedEnvironment(configuration.services.postgres)
+    for (const key of ['POSTGRES_DB','POSTGRES_USER','POSTGRES_PASSWORD']) ensure(observed[key] === retained[key], 'RESTORE_DATABASE_IDENTITY_CHANGED')
     const source = Object.fromEntries(Object.entries(inventory).map(([name, item]) => [name, descriptor(item)]))
-    for (const name of [...applicationServices, 'minio', 'minio-init']) if (inventory[name]) ensure(!inventory[name].State.Running, 'RESTORE_WRITERS_RUNNING')
+    for (const name of [...applicationServices, 'catalog-worker', 'minio', 'minio-init']) if (inventory[name]) ensure(!inventory[name].State.Running, 'RESTORE_WRITERS_RUNNING')
     const pg = configuration.services.postgres.environment
     ensure(pg.POSTGRES_DB && !['template0', 'template1'].includes(pg.POSTGRES_DB), 'RESTORE_DATABASE_UNSUPPORTED')
     queuesEmpty(driver, inventory.rabbitmq.Id)
@@ -82,6 +90,7 @@ export function restoreRelease(directory, manifest, bundle, runtime, backupRoot,
   checkBackupCandidate(recovery.backup_state, manifest, metadata)
   const id = jsonHash([identity(manifest), initial.revision, attempt])
   const volumes = { postgres: 'pizza-recovered-' + id.slice(0, 40) + '-pg', minio: 'pizza-recovered-' + id.slice(0, 40) + '-minio' }
+  if (plan.source.elasticsearch) volumes.elasticsearch = 'pizza-recovered-' + id.slice(0, 40) + '-es'
   const completed = recoveryTransition(initial, 'recovery_complete', volumes)
   const check = () => {
     assertOperationLock(directory)
@@ -104,6 +113,12 @@ export function restoreRelease(directory, manifest, bundle, runtime, backupRoot,
     privateDirectory(path)
   }
   const configuration = driver.check(initial, initial.current, sourceBundle, sourceRuntime)
+  const candidate = driver.check(recovery.initial_state, manifest, bundle, runtime)
+  const archivedProfile = configuration.postgresCredentials?.target
+  const sourceProfile = candidate.postgresCredentials?.source
+  ensure((archivedProfile?.mode ?? 'legacy') === (sourceProfile?.mode ?? 'legacy') &&
+    (sourceProfile?.mode !== 'split' || archivedProfile.runtime_password === sourceProfile.runtime_password), 'RESTORE_CREDENTIAL_MODE_MISMATCH')
+  const database = recoveryDatabase(metadata, renderedEnvironment(configuration.services.postgres), archivedProfile, candidate.postgresCredentials?.target)
   const images = { php: driver.image(initial.current.images.php), nginx: driver.image(initial.current.images.nginx) }
   const model = modelFor(configuration, plan.source, images, id, volumes)
   const modelPath = join(launchFolder, 'compose.json')
@@ -126,11 +141,8 @@ export function restoreRelease(directory, manifest, bundle, runtime, backupRoot,
     launch.stopDatabase()
     if (!fs.existsSync(stoppedPath)) savePlan(stoppedPath, folder, launch.read('stopped-postgres'))
   }
-  const pg = configuration.services.postgres.environment
-  const data = driver.restoreData ? driver.restoreData(dataFolder, { id, volumes, metadata, backup_path: recovery.backup_path }) : new RestoreData(driver, dataFolder,
-    { id, volumes, metadata, backup_path: recovery.backup_path, utility_image: driver.backup.config.utility_image,
-      database: Object.fromEntries([['name', pg.POSTGRES_DB], ['user', pg.POSTGRES_USER], ['password', pg.POSTGRES_PASSWORD]]
-        .map(([key, value]) => [key, String(value).replaceAll('$$', '$')])) })
+  const dataPlan = { resetCatalog: Boolean(volumes.elasticsearch && model.services['catalog-maintenance']), id, volumes, metadata, backup_path: recovery.backup_path, utility_image: driver.backup.config.utility_image, database }
+  const data = driver.restoreData ? driver.restoreData(dataFolder, dataPlan) : new RestoreData(driver, dataFolder, dataPlan)
   data.check = () => { check();launch.guard() }
   const abandon = () => {
     // Only a confirmed terminal task failure permits a fresh attempt. Keep
@@ -169,7 +181,7 @@ export function restoreRelease(directory, manifest, bundle, runtime, backupRoot,
   const verifiedPath = join(folder, 'verified.json')
   const verified = { event: 'recovery_verified', project: initial.project,
     operation_id: identity(manifest), release_id: identity(initial.current), revision: initial.revision, backup_path: recovery.backup_path,
-    volumes, containers_sha256: jsonHash(Object.fromEntries(Object.entries(inventory).filter(([name]) => name !== 'release-migration').map(([name, item]) => [name, descriptor(item)]))) }
+    compose_sha256: jsonHash(model), volumes, containers_sha256: jsonHash(Object.fromEntries(Object.entries(inventory).filter(([name]) => name !== 'release-migration').map(([name, item]) => [name, descriptor(item)]))) }
   if (!fs.existsSync(verifiedPath)) savePlan(verifiedPath, folder, verified)
   ensure(isDeepStrictEqual(readJson(verifiedPath), verified), 'RESTORE_VERIFICATION_CHANGED')
   check()

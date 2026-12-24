@@ -10,7 +10,9 @@ use App\Modules\Auth\Domain\Events\UserRegisteredEvent;
 use App\Modules\Auth\Infrastructure\Mail\WelcomeEmailStub;
 use App\Modules\Auth\Infrastructure\Session\DatabaseSessionHandler;
 use App\Modules\Auth\Presentation\Middleware\StartSession;
+use App\Modules\Catalog\Application\Contracts\ProductSearch;
 use App\Modules\Catalog\Domain\Models\Product;
+use App\Modules\Catalog\Infrastructure\Search\ElasticsearchProductSearch;
 use App\Modules\Catalog\Presentation\Observers\ProductObserver;
 use App\Modules\Report\Application\Contracts\ReportCompletionPublisher;
 use App\Modules\Report\Application\Contracts\ReportOrderItemReader;
@@ -22,8 +24,11 @@ use App\Modules\Report\Infrastructure\Persistence\ReportOrderItemQuery;
 use App\Modules\Report\Infrastructure\Storage\ReportStorage as InfrastructureReportStorage;
 use App\Shared\Application\Outbox\Contracts\OutboxEventRepository;
 use App\Shared\Application\Outbox\Contracts\OutboxRepository;
+use App\Shared\Infrastructure\Database\MigrationPostgresConnector;
 use App\Shared\Infrastructure\Outbox\Repositories\DatabaseOutboxEventRepository;
 use App\Shared\Infrastructure\Outbox\Repositories\DatabaseOutboxRepository;
+use Elastic\Elasticsearch\Client;
+use Elastic\Elasticsearch\ClientBuilder;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Foundation\Application;
@@ -44,6 +49,20 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        $this->app->bind(ProductSearch::class, ElasticsearchProductSearch::class);
+        $this->app->singleton(Client::class, static function (): Client {
+            $builder = ClientBuilder::create()->setHosts([config()->string('elasticsearch.host')]);
+            $key = config('elasticsearch.api_key');
+            if (is_string($key) && $key !== '') {
+                $builder->setApiKey($key);
+            } elseif (is_string($username = config('elasticsearch.username'))) {
+                $builder->setBasicAuthentication($username, config()->string('elasticsearch.user_password'));
+            }
+
+            return $builder->build();
+        });
+        $this->app->bind('db.connector.pgsql', MigrationPostgresConnector::class);
+
         if ($this->app->environment(['local', 'testing'])
             && config('telescope.enabled') === true
             && class_exists(PackageTelescopeServiceProvider::class)

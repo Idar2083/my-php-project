@@ -57,7 +57,7 @@ ARG HOST_UID=1000
 ARG HOST_GID=1000
 
 # Xdebug only for dev
-RUN install-php-extensions xdebug-3.5.3
+RUN install-php-extensions xdebug-3.5.3 pcntl
 
 COPY docker/php/conf/xdebug.ini /usr/local/etc/php/conf.d/xdebug.ini
 COPY docker/php/conf/xdebug-profile.ini /usr/local/etc/php/profile.d/xdebug.ini
@@ -122,6 +122,13 @@ CMD ["php-fpm"]
 
 # === CI ===
 FROM base AS ci
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-client \
+ && rm -rf /var/lib/apt/lists/*
+
+# Catalog concurrency tests use asynchronous pg_send_query alongside PDO.
+RUN docker-php-ext-install pgsql
 
 ENV APP_ENV=testing \
     APP_DEBUG=1 \

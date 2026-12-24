@@ -1,14 +1,14 @@
+import { checkSearchInventory, expectedSearch, retainedModel, removeAddedSearch } from './search-infrastructure.mjs'
 import fs from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { assertOperationLock, checkBackupCandidate, checkCandidate, identity, persist, readState, recoveryTransition } from './state.mjs'
-import { configurationHash, privateDirectory, savePlan } from './coordinator.mjs'
+import { assertOperationLock, checkCredentialSource, checkBackupCandidate, checkCandidate, identity, persist, readState, recoveryTransition } from './state.mjs'
+import { configurationHash, jsonHash, privateDirectory, savePlan } from './coordinator.mjs'
 import { config, restoreTest, verifyBackup } from './backup.mjs'
 import { ensure, readJson, verifyFiles } from './backup-format.mjs'
 import { DockerCoordinator } from './coordinator-docker.mjs'
 import { applicationServices, infrastructureServices, descriptor, ReleaseRuntime } from './release-runtime.mjs'
-import { checkDatabase } from './release-run.mjs'
 import { RecoveryRuntime } from './recovery-runtime.mjs'
 import { validate as validateManifest } from './manifest.mjs'
 
@@ -30,19 +30,35 @@ export function recoverRelease(directory, manifest, bundle, runtime, backupRoot,
   if (!fs.existsSync(planPath)) {
     ensure(state.current && state.operation && offsets[state.operation.phase] !== undefined, 'RECOVERY_NOT_ELIGIBLE')
     const configuration = driver.check(state, manifest, bundle, runtime)
+    const binding = configurationHash(configuration, driver.backup.config, backupRoot)
+    if (state.operation.configuration_sha256) ensure(state.operation.configuration_sha256 === binding, 'RECOVERY_CONFIG_CHANGED')
     driver.images(state.current)
-    const inventory = new ReleaseRuntime(driver, folder, { project: state.project }).inventory()
+    const launchFolder = join(directory, `launch-${identity(manifest)}-${state.revision - offsets[state.operation.phase]}`)
+    const launchPlanPath = join(launchFolder, 'plan.json')
+    if (configuration.services?.elasticsearch) {
+      driver.backup.expectedSearch = expectedSearch(retainedModel(directory, state, manifest, driver))
+      if (fs.existsSync(launchPlanPath)) {
+        const launchPlan = readJson(launchPlanPath)
+        ensure(launchPlan.operation_id === identity(manifest) && launchPlan.project === state.project &&
+          launchPlan.configuration_sha256 === binding && launchPlan.compose_sha256 === jsonHash(readJson(join(launchFolder, 'compose.json'))),
+          'RECOVERY_CONFIG_CHANGED')
+        checkBackupCandidate(launchPlan.initial_state, manifest, verifyBackup(launchPlan.backup_path, driver.backup))
+        const launch = new ReleaseRuntime(driver, launchFolder, launchPlan, configuration)
+        removeAddedSearch(launch)
+      }
+    }
+    const inventory = new ReleaseRuntime(driver, folder, { project: state.project, search: driver.backup.expectedSearch }).inventory()
+    if (configuration.services?.elasticsearch) checkSearchInventory(Object.values(inventory), driver.backup.expectedSearch)
     const source = Object.fromEntries(Object.entries(inventory).map(([name, item]) => [name, descriptor(item)]))
     for (const name of [...applicationServices, ...infrastructureServices]) ensure(source[name], 'RECOVERY_SERVICE_MISSING')
     const mode = state.operation.phase === 'backup_ready' ? 'rollback' : 'manual'
     let backupState, backupPath
-    const launchFolder = join(directory, `launch-${identity(manifest)}-${state.revision - offsets[state.operation.phase]}`)
     if (mode === 'rollback') {
-      checkDatabase(configuration, inventory)
+      checkCredentialSource(configuration, inventory)
       ensure(!inventory['release-migration'], 'UNEXPECTED_MIGRATION_CONTAINER')
       // Reuse the completed backup and original quiesce evidence; never create a replacement.
       const quiesce = readJson(join(directory, `quiesce-${identity(manifest)}-${state.revision - 3}.json`))
-      ensure(quiesce.configuration_sha256 === configurationHash(configuration, driver.backup.config, backupRoot), 'RECOVERY_CONFIG_CHANGED')
+      ensure(quiesce.configuration_sha256 === binding, 'RECOVERY_CONFIG_CHANGED')
       const entries = fs.readdirSync(backupRoot).filter(name => /^[a-f0-9]{64}$/.test(name))
       const matches = entries.filter(name => {
         const metadata = readJson(join(backupRoot, name, 'metadata.json'))
@@ -62,9 +78,10 @@ export function recoverRelease(directory, manifest, bundle, runtime, backupRoot,
       if (fs.existsSync(join(launchFolder, 'plan.json'))) ensure(isDeepStrictEqual(source, readJson(join(launchFolder, 'plan.json')).source), 'RECOVERY_SOURCE_CHANGED')
     } else {
       const launchPlan = readJson(join(launchFolder, 'plan.json'))
-      ensure(launchPlan.configuration_sha256 === configurationHash(configuration, driver.backup.config, backupRoot), 'RECOVERY_CONFIG_CHANGED')
+      ensure(launchPlan.configuration_sha256 === binding, 'RECOVERY_CONFIG_CHANGED')
+      ensure(launchPlan.compose_sha256 === jsonHash(readJson(join(launchFolder, 'compose.json'))), 'RECOVERY_CONFIG_CHANGED')
       // Validate all existing launch receipts before adopting partially started containers.
-      const launch = new ReleaseRuntime(driver, launchFolder, launchPlan)
+      const launch = new ReleaseRuntime(driver, launchFolder, launchPlan, configuration)
       launch.loadSchedulerRepair()
       launch.guard()
       backupState = launchPlan.initial_state; backupPath = launchPlan.backup_path
@@ -74,7 +91,7 @@ export function recoverRelease(directory, manifest, bundle, runtime, backupRoot,
     ensure(Object.keys(networks).length && Object.values(networks).every(Boolean), 'RECOVERY_NETWORK_MISSING')
     const plan = { schema_version: 1, project: state.project, operation_id: identity(manifest), mode, initial_state: state,
       backup_state: backupState, backup_path: backupPath, source, networks,
-      configuration_sha256: configurationHash(configuration, driver.backup.config, backupRoot) }
+      configuration_sha256: binding }
     // Recheck before publishing: never adopt a changed source as a new baseline.
     const check = new RecoveryRuntime(driver, folder, plan);check.guard()
     savePlan(planPath, folder, plan)
@@ -87,17 +104,19 @@ export function recoverRelease(directory, manifest, bundle, runtime, backupRoot,
   ensure(isDeepStrictEqual(state, initial) || isDeepStrictEqual(state, pending) || (completed && isDeepStrictEqual(state, completed)), 'RECOVERY_STATE_CHANGED')
   const action = new RecoveryRuntime(driver, folder, plan)
   const guard = action.guard.bind(action)
+  const checkConfiguration = () => ensure(configurationHash(driver.check(initial, manifest, bundle, runtime), driver.backup.config, backupRoot) === plan.configuration_sha256, 'RECOVERY_CONFIG_CHANGED')
   action.guard = () => {
-    ensure(configurationHash(driver.check(initial, manifest, bundle, runtime), driver.backup.config, backupRoot) === plan.configuration_sha256, 'RECOVERY_CONFIG_CHANGED')
+    checkConfiguration()
     driver.images(initial.current)
     checkBackupCandidate(plan.backup_state, manifest, verifyFiles(plan.backup_path))
     const actualState = readState(directory)
     ensure(isDeepStrictEqual(actualState, initial) || isDeepStrictEqual(actualState, pending) || (completed && isDeepStrictEqual(actualState, completed)), 'RECOVERY_STATE_CHANGED')
     return guard()
   }
+  checkConfiguration()
   checkBackupCandidate(plan.backup_state, manifest, verifyBackup(plan.backup_path, driver.backup))
   // Restore tests use only isolated resources; live PostgreSQL and MinIO are never restored.
-  restoreTest(plan.backup_path, driver.backup)
+  restoreTest(plan.backup_path, driver.backup, true)
   action.guard()
   if (isDeepStrictEqual(state, initial)) { persist(directory, state, pending, { recovery: planPath });state = pending }
   if (plan.mode === 'manual') {

@@ -109,9 +109,10 @@ final class ProductDocumentationTest extends TestCase
             $this->assertArrayHasKey($name, $document['components']['schemas']);
         }
         $this->assertSame([], $operation['security']);
-        $this->assertSame(['200', '422'], array_map('strval', array_keys($operation['responses'])));
-        $this->assertSame(['page'], array_column($operation['parameters'], 'name'));
+        $this->assertSame(['200', '422', '503'], array_map('strval', array_keys($operation['responses'])));
+        $this->assertSame(['page', 'q', 'category', 'sort'], array_column($operation['parameters'], 'name'));
         $this->assertSame(1, $operation['parameters'][0]['schema']['minimum']);
+        $this->assertSame(333, $operation['parameters'][0]['schema']['maximum']);
         $this->assertArrayHasKey('503', $document['paths']['/api/products/{product}/image/{version}']['get']['responses']);
 
         $walk = function (array $node) use (&$walk, $document): void {

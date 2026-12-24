@@ -28,6 +28,7 @@ export class FakeBackup {
   inventory(stopped) { this.calls.push(stopped ? 'stopped' : 'inventory'); return ['stable-writer-state'] }
   preflightTools() {}
   estimate() { return 1n }
+  roleContract() { return { mode: 'legacy', managed: false, database: 'pizza', admin: 'admin', security_sha256: 'a'.repeat(64) } }
   version() { return '15.10' }
   dump(path) { this.calls.push('dump'); for (const name of ['postgres.dump', 'globals.sql']) fs.writeFileSync(join(path, name), 'controlled fixture ' + name) }
   toc() { this.calls.push('toc') }

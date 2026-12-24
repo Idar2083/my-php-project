@@ -37,6 +37,8 @@ cachegrind.out.*
 /id_rsa
 /id_ed25519
 /runtime.env
+runtime.env.*.postgres.json
+.runtime-search-*/
 /runtime.*.env
 /*.runtime.env
 /backup-config*.json

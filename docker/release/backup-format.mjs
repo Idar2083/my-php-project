@@ -4,6 +4,13 @@ import { join, basename } from 'node:path'
 
 export const files = ['postgres.dump', 'globals.sql', 'minio.zip']
 export function ensure(value, code = 'INVALID_BACKUP') { if (!value) throw new Error(code) }
+// Older catalog binaries may exit on the image's stop signal. Their writes are
+// fenced by the source index block before publication. OOM remains a failure.
+export function stoppedWriter(item) {
+  const { State: state } = item
+  return !state.Running && !state.OOMKilled && (state.ExitCode === 0 ||
+    (item.Config.Labels['com.docker.compose.service'] === 'catalog-worker' && state.Status === 'exited' && [131, 137, 143].includes(state.ExitCode)))
+}
 export function fields(value, keys) {
   ensure(value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join() === [...keys].sort().join())
 }
@@ -33,7 +40,15 @@ export function validateMetadata(m) {
   for (const key of ['release_id', 'operation_id']) ensure(typeof m[key] === 'string' && /^[a-f0-9]{64}$/.test(m[key]))
   ensure(typeof m.git_sha === 'string' && /^[a-f0-9]{40}$/.test(m.git_sha))
   ensure(Number.isSafeInteger(m.state_revision) && m.state_revision >= 0)
-  fields(m.postgres, ['server_version', 'image', 'format', 'globals'])
+  const hasRoles = Object.hasOwn(m.postgres, 'role_contract')
+  fields(m.postgres, ['server_version', 'image', 'format', 'globals', ...(hasRoles ? ['role_contract'] : [])])
+  if (hasRoles) {
+    const r = m.postgres.role_contract
+    fields(r, ['mode', 'managed', 'database', 'admin', 'security_sha256'])
+    ensure(['legacy', 'prepared', 'split'].includes(r.mode) && typeof r.managed === 'boolean' && (r.managed || r.mode === 'legacy'))
+    for (const name of [r.database, r.admin]) ensure(typeof name === 'string' && name && !/[\r\n\0]/.test(name))
+    ensure(typeof r.security_sha256 === 'string' && /^[0-9a-f]{64}$/.test(r.security_sha256))
+  }
   fields(m.minio, ['image', 'format'])
   for (const image of [m.postgres.image, m.minio.image]) ensure(typeof image === 'string' && /^sha256:[a-f0-9]{64}$/.test(image))
   ensure(typeof m.postgres.server_version === 'string' && /^\d+\.\d+(?:\.\d+)?(?: \([A-Za-z0-9 .+~:/_-]+\))?$/.test(m.postgres.server_version))

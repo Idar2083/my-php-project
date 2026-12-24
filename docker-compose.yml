@@ -46,6 +46,9 @@ services:
         YOOKASSA_PUBLIC_BASE_URL: ${YOOKASSA_PUBLIC_BASE_URL:-}
         YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
 
+        ELASTICSEARCH_HOST: ${ELASTICSEARCH_HOST:-http://elasticsearch:9200}
+        ELASTICSEARCH_WRITE_ALIAS: ${ELASTICSEARCH_WRITE_ALIAS:-products-write}
+        ELASTICSEARCH_PRODUCTS_INDEX: ${ELASTICSEARCH_PRODUCTS_INDEX:-products-v1}
         DB_HOST: postgres
         DB_PORT: 5432
         DB_DATABASE: ${POSTGRES_DB}
@@ -114,8 +117,24 @@ services:
       php:
         condition: service_healthy
 
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0@sha256:af6b869f3145a0f58406a780a6a212e50f54ab52f7eee94b402790d45858cb17
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: ${ELASTICSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
   postgres:
     image: postgres:15-alpine
+    command: ["postgres", "-c", "max_prepared_transactions=1"]
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -138,14 +157,20 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
     ports:
       - "127.0.0.1:${REDIS_PORT}:6379"
+    # Configure Redis on stdin so the password never becomes a process argument.
+    # Hex escapes preserve whitespace, quotes and backslashes in redis.conf.
     command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --requirepass
-      - "${REDIS_PASSWORD}"
+      - sh
+      - -ec
+      - |
+        set -o pipefail
+        encoded=$$(printf '%s' "$$REDIS_PASSWORD" | od -An -v -tx1 | tr -d ' \n' | sed 's/../\\x&/g')
+        exec docker-entrypoint.sh redis-server - <<EOF
+        appendonly yes
+        requirepass "$$encoded"
+        EOF
     healthcheck:
-      test: [ "CMD-SHELL", "redis-cli -a $${REDIS_PASSWORD} ping | grep PONG" ]
+      test: [ "CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG' ]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -162,7 +187,15 @@ services:
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
-      test: [ "CMD", "rabbitmq-diagnostics", "-q", "ping" ]
+      # Docker probes run as root even after the server drops privileges.
+      # Only the broker may initialize the shared Erlang cookie.
+      test:
+        - CMD
+        - su-exec
+        - rabbitmq
+        - sh
+        - -ec
+        - 'test -s /var/lib/rabbitmq/.erlang.cookie && exec rabbitmq-diagnostics -q check_running'
       interval: 5s
       timeout: 5s
       retries: 10
@@ -268,6 +301,7 @@ services:
         mc ls "application/$${MINIO_BUCKET}/reports/" >/dev/null 2>&1 || { echo "MinIO application policy verification failed." >&2; exit 1; }
 
 volumes:
+  elasticsearch_data:
   pg_data:
   rabbitmq_data:
   minio_data:

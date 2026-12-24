@@ -18,6 +18,10 @@ x-app-production-environment: &app-production-environment
   RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD for production}
   RABBITMQ_VHOST: /
 
+  ELASTICSEARCH_HOST: ${ELASTICSEARCH_HOST:-http://elasticsearch:9200}
+  ELASTICSEARCH_API_KEY: ${ELASTICSEARCH_API_KEY:-}
+  ELASTICSEARCH_WRITE_ALIAS: ${ELASTICSEARCH_WRITE_ALIAS:-products-write}
+  ELASTICSEARCH_PRODUCTS_INDEX: ${ELASTICSEARCH_PRODUCTS_INDEX:-products-v1}
   DB_CONNECTION: ${DB_CONNECTION:?Set DB_CONNECTION for production}
   DB_HOST: ${DB_HOST:?Set DB_HOST for production}
   DB_PORT: ${DB_PORT:?Set DB_PORT for production}
@@ -48,6 +52,18 @@ x-yookassa-environment: &yookassa-environment
   YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
 
 services:
+  elasticsearch:
+    environment:
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      ELASTIC_PASSWORD: ${ELASTICSEARCH_PASSWORD:?Set Elasticsearch bootstrap password}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS -u "elastic:$$ELASTIC_PASSWORD" 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s'
+    restart: unless-stopped
+
   php:
     user: www-data
     build:
@@ -227,22 +243,7 @@ services:
     restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD for production}
-    command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --requirepass
-      - "${REDIS_PASSWORD:?Set REDIS_PASSWORD for production}"
     ports: !reset []
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep PONG"
-        ]
-      interval: 5s
-      timeout: 5s
-      retries: 5
 
   rabbitmq:
     environment:
