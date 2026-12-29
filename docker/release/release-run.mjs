@@ -1,3 +1,4 @@
+import { provisionBootstrapDatabase } from './postgresql-provision.mjs'
 import { addCatalogServices, freezeSearch, startSearch } from './search-infrastructure.mjs'
 import fs from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -160,7 +161,13 @@ export function continueRelease(directory, manifest, bundle, runtime, backupRoot
       transition('migrating')
     }
     if (state.operation.phase === 'migrating') { launch.migrate(); transition('migrated') }
-    if (state.operation.phase === 'migrated') { launch.migrationCompleted(); transition('starting') }
+    if (state.operation.phase === 'migrated') {
+      launch.migrationCompleted()
+      if (!state.current && configuration.services.elasticsearch) {
+        provisionBootstrapDatabase(driver.backup, configuration.postgresCredentials?.target, 'verify')
+      }
+      transition('starting')
+    }
     if (state.operation.phase === 'starting') { launch.startApplication(); transition('verified') }
     launch.health()
     transition('committed')

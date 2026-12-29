@@ -35,6 +35,8 @@
   `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` — локальные административные учётные
   данные сервисов. Для приложения задайте отдельные случайные
   `MINIO_APP_USER` и `MINIO_APP_PASSWORD`; не используйте root credentials.
+- Для PostgreSQL задайте три разных случайных пароля `CATALOG_RUNTIME_PASSWORD`,
+  `CATALOG_MIGRATOR_PASSWORD` и `CATALOG_WORKER_PASSWORD`, отличных от `POSTGRES_PASSWORD`.
 - `JWT_SECRET` — случайный секрет JWT. Не используйте тестовые ключи.
 - Остальные параметры берутся из корневого `.env`: `POSTGRES_DB`, `POSTGRES_USER`,
   `MINIO_BUCKET`, `PRODUCTS_CACHE_TTL` и опубликованные порты. Меняйте их локально
@@ -74,16 +76,39 @@ make composer-install
 docker compose --env-file .env --env-file .env.local exec -T php php artisan key:generate
 ```
 
-Для нового окружения создайте схему БД, затем запустите проект целиком:
+Для новой БД выполните команды по порядку из корня проекта. Оставьте PHP и
+PostgreSQL запущенными после предыдущих шагов.
 
 ```bash
-docker compose --env-file .env --env-file .env.local exec -T php php artisan migrate
+make migrate
+make search-init
 make up
 ```
 
-Теперь `APP_KEY` задан до запуска Nginx и frontend, который ожидает healthy Nginx.
-Товары добавляются через существующий admin API. Для последующих запусков уже
-подготовленного окружения достаточно `make up`.
+1. `make migrate` подготавливает роли и функцию триггера от имени `POSTGRES_USER`,
+   выполняет миграции через `pizza_migrator` и проверяет права.
+2. `make search-init` запускает Elasticsearch, ждёт его готовности и вызывает
+   `php artisan catalog:search-reindex --recover` через `pizza_migrator` в контейнере PHP.
+   Команда создаёт индекс и alias, завершает инициализацию и снимает паузу синхронизации.
+   Если инициализация прервалась, после устранения причины повторите этот шаг.
+3. `make up` подключает `docker-compose.catalog-worker.yml` к `docker-compose.yml`.
+   PHP работает как `pizza_runtime`, а `catalog-worker` запускает `catalog:sync-products`
+   как `pizza_catalog_worker`. Товары можно добавлять через admin API.
+
+Пароли ролей берутся из `CATALOG_MIGRATOR_PASSWORD`, `CATALOG_RUNTIME_PASSWORD`
+и `CATALOG_WORKER_PASSWORD` соответственно. Для локального Elasticsearch действуют
+значения по умолчанию `ELASTICSEARCH_HOST=http://elasticsearch:9200`,
+`ELASTICSEARCH_PRODUCTS_INDEX=products-v1`, `ELASTICSEARCH_WRITE_ALIAS=products-write`.
+Если их нужно изменить, задайте значения в корневом `.env.local` до первого запуска.
+Имя физического индекса и alias должны различаться.
+
+Для следующих запусков достаточно `make up`. Чтобы запустить только воркер
+с зависимостями в уже подготовленном окружении, используйте оба Compose-файла.
+
+```bash
+docker compose --env-file .env --env-file .env.local \
+  -f docker-compose.yml -f docker-compose.catalog-worker.yml up -d --build --wait catalog-worker
+```
 
 ## Production (этап 12.2)
 

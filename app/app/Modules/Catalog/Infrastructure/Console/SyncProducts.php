@@ -22,6 +22,9 @@ final class SyncProducts extends Command
             return self::FAILURE;
         }
 
+        $session = DB::connection()->getPdo();
+        $session->exec('LISTEN catalog_reconcile');
+        $retryAt = null;
         $stopping = false;
         if (!$this->option('once')) {
             $this->trap([SIGTERM, SIGINT, SIGQUIT], static function () use (&$stopping): void {
@@ -30,6 +33,23 @@ final class SyncProducts extends Command
         }
         do {
             for ($count = 0; !$stopping && $count < 50 && $sync->processOne(); ++$count) {
+            }
+            $requested = false;
+            while (($session->pgsqlGetNotify(\PDO::FETCH_ASSOC)['message'] ?? null) === 'catalog_reconcile') {
+                $requested = true;
+            }
+            if (!$stopping && ($requested || ($retryAt !== null && time() >= $retryAt))) {
+                try {
+                    $this->call('catalog:search-reconcile');
+                    $retryAt = null;
+                } catch (\Throwable) {
+                    // Retry once after ES's deletion retention window, without blocking events.
+                    $retryAt = $requested ? time() + 90 : null;
+                    if ($this->option('once')) {
+                        return self::FAILURE;
+                    }
+                    $this->error($retryAt === null ? 'Reconciliation deferred until next schedule.' : 'Reconciliation retry in 90 seconds.');
+                }
             }
             if ($this->option('once')) {
                 return self::SUCCESS;

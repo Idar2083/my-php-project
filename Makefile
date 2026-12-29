@@ -9,26 +9,36 @@ include .env.local
 export
 endif
 
-.PHONY: up down logs bash composer-install openapi jwt-secret
+LOCAL_COMPOSE = docker compose --env-file .env --env-file .env.local -f docker-compose.yml -f docker-compose.catalog-worker.yml
+
+.PHONY: up down logs bash composer-install openapi jwt-secret search-init
 
 up:
-	docker compose --env-file .env --env-file .env.local \
+	$(LOCAL_COMPOSE) \
     		up -d --build --remove-orphans
 	$(MAKE) composer-install
 	$(MAKE) openapi
-	docker compose --env-file .env --env-file .env.local \
+	$(LOCAL_COMPOSE) \
 		--profile frontend up -d --build --wait frontend
 	@echo "Frontend is available at: http://localhost:$${FRONTEND_PORT:-5173}/"
 	@echo "Application is available at: http://localhost:$${NGINX_PORT}/"
 
 down:
-	docker compose --profile frontend down
+	$(LOCAL_COMPOSE) --profile frontend down
 
 logs:
-	docker compose logs -f
+	$(LOCAL_COMPOSE) logs -f
 
 bash:
 	docker compose exec php bash
+
+.PHONY: migrate
+migrate:
+	bash docker/migrate-local.sh
+
+search-init:
+	$(LOCAL_COMPOSE) up -d --wait elasticsearch
+	DB_PASSWORD="$${CATALOG_MIGRATOR_PASSWORD:?}" $(LOCAL_COMPOSE) exec -T -e DB_USERNAME=pizza_migrator -e DB_PASSWORD php php artisan catalog:search-reindex --recover
 
 composer-install:
 	docker compose exec -T php sh -lc 'mkdir -p vendor && composer install --no-interaction --prefer-dist'

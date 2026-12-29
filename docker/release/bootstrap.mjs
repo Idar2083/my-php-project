@@ -1,3 +1,4 @@
+import { provisionBootstrapDatabase } from './postgresql-provision.mjs'
 import fs from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -149,6 +150,9 @@ export function bootstrapRelease(directory, manifest, bundle, runtime, backupRoo
     // No application process has run. An unexpected schema blocks adoption;
     // never delete tables or silently treat an existing database as empty.
     ensure(driver.backup.pg('exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN (\'pg_catalog\',\'information_schema\') AND n.nspname !~ \'^pg_toast\' AND c.relkind IN (\'r\',\'p\',\'v\',\'m\',\'S\',\'f\')"') === '0', 'BOOTSTRAP_DATABASE_NOT_EMPTY')
+    if (configuration.services.elasticsearch) {
+      provisionBootstrapDatabase(driver.backup, configuration.postgresCredentials?.target, 'prepare')
+    }
     if (fs.existsSync(settingsPath)) ensure(isDeepStrictEqual(readJson(settingsPath), driver.backup.config), 'BOOTSTRAP_SETTINGS_CHANGED')
     else savePlan(settingsPath, folder, driver.backup.config)
     persist(directory, null, initial)

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { assertOperationLock, checkCredentialSource, checkBackupCandidate, checkCandidate, identity, persist, readState, recoveryTransition } from './state.mjs'
+import { advance, assertOperationLock, checkCredentialSource, checkBackupCandidate, checkCandidate, identity, persist, readState, recoveryTransition } from './state.mjs'
 import { configurationHash, jsonHash, privateDirectory, savePlan } from './coordinator.mjs'
 import { config, restoreTest, verifyBackup } from './backup.mjs'
 import { ensure, readJson, verifyFiles } from './backup-format.mjs'
@@ -35,6 +35,7 @@ export function recoverRelease(directory, manifest, bundle, runtime, backupRoot,
     driver.images(state.current)
     const launchFolder = join(directory, `launch-${identity(manifest)}-${state.revision - offsets[state.operation.phase]}`)
     const launchPlanPath = join(launchFolder, 'plan.json')
+    let launch
     if (configuration.services?.elasticsearch) {
       driver.backup.expectedSearch = expectedSearch(retainedModel(directory, state, manifest, driver))
       if (fs.existsSync(launchPlanPath)) {
@@ -43,7 +44,24 @@ export function recoverRelease(directory, manifest, bundle, runtime, backupRoot,
           launchPlan.configuration_sha256 === binding && launchPlan.compose_sha256 === jsonHash(readJson(join(launchFolder, 'compose.json'))),
           'RECOVERY_CONFIG_CHANGED')
         checkBackupCandidate(launchPlan.initial_state, manifest, verifyBackup(launchPlan.backup_path, driver.backup))
-        const launch = new ReleaseRuntime(driver, launchFolder, launchPlan, configuration)
+        launch = new ReleaseRuntime(driver, launchFolder, launchPlan, configuration)
+        launch.loadSchedulerRepair()
+        // A crash after rm can leave only the removal intent. Complete its receipt
+        // before guard checks the topology, without removing a live container.
+        if (launch.read('remove-intent-elasticsearch') && !launch.inventory().elasticsearch) removeAddedSearch(launch)
+        if (launch.hasPostgresRepair()) {
+          // Match continue's release binding before accepting a new PostgreSQL start.
+          let expected = launchPlan.initial_state
+          for (const phase of ['migrating', 'migrated', 'starting', 'verified']) {
+            if (expected.revision === state.revision) break
+            expected = advance(expected, manifest, phase)
+          }
+          ensure(['starting', 'verified'].includes(state.operation.phase) && isDeepStrictEqual(state, expected) &&
+            launchPlan.bundle === bundle && state.operation.configuration_sha256 === binding && !launch.schedulerRepair,
+            'RELEASE_PLAN_CONFLICT')
+          launch.checkPostgresRepair(configuration, false)
+        }
+        if (state.operation.phase !== 'backup_ready') launch.guard()
         removeAddedSearch(launch)
       }
     }
@@ -81,8 +99,11 @@ export function recoverRelease(directory, manifest, bundle, runtime, backupRoot,
       ensure(launchPlan.configuration_sha256 === binding, 'RECOVERY_CONFIG_CHANGED')
       ensure(launchPlan.compose_sha256 === jsonHash(readJson(join(launchFolder, 'compose.json'))), 'RECOVERY_CONFIG_CHANGED')
       // Validate all existing launch receipts before adopting partially started containers.
-      const launch = new ReleaseRuntime(driver, launchFolder, launchPlan, configuration)
-      launch.loadSchedulerRepair()
+      if (!launch) {
+        launch = new ReleaseRuntime(driver, launchFolder, launchPlan, configuration)
+        launch.loadSchedulerRepair()
+      }
+      ensure(isDeepStrictEqual(launch.plan, launchPlan), 'RECOVERY_CONFIG_CHANGED')
       launch.guard()
       backupState = launchPlan.initial_state; backupPath = launchPlan.backup_path
     }
@@ -92,6 +113,11 @@ export function recoverRelease(directory, manifest, bundle, runtime, backupRoot,
     const plan = { schema_version: 1, project: state.project, operation_id: identity(manifest), mode, initial_state: state,
       backup_state: backupState, backup_path: backupPath, source, networks,
       configuration_sha256: binding }
+    if (launch?.postgresSource && !launch.plan.source['catalog-worker']) {
+      const worker = launch.read('created-catalog-worker')
+      ensure(worker && worker.id === source['catalog-worker']?.id, 'RECOVERY_SOURCE_CHANGED')
+      plan.added_catalog_worker = worker.id
+    }
     // Recheck before publishing: never adopt a changed source as a new baseline.
     const check = new RecoveryRuntime(driver, folder, plan);check.guard()
     savePlan(planPath, folder, plan)

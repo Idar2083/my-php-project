@@ -34,6 +34,41 @@ final readonly class ProductSync
         }
     }
 
+    /** Scheduled scans share the maintenance lock but never change the generation. */
+    public function reconcile(CatalogProjection $projection): ReconciliationStats
+    {
+        $session = DB::connection()->getPdo();
+        if (!$session->query('SELECT pg_try_advisory_lock(155, 2)')->fetchColumn()) {
+            throw new \RuntimeException('Catalog maintenance already running.');
+        }
+
+        try {
+            $gate = $session->query('SELECT * FROM public.catalog_search_control WHERE id=1')->fetch(\PDO::FETCH_OBJ);
+            if (!$gate || $gate->paused || $gate->phase !== 'idle' || $gate->alias_name !== config()->string('elasticsearch.write_alias')) {
+                throw new \RuntimeException('Catalog projection is not ready.');
+            }
+            $this->assertAlias($gate);
+            $stats = new ReconciliationStats();
+            $projection->scan($session, $gate->alias_name, null, static fn (): null => null, false, $stats, viaAlias: true);
+            $projection->removeOrphans($session, $gate->alias_name, $stats);
+
+            return $stats;
+        } finally {
+            $session->query('SELECT pg_advisory_unlock(155, 2)');
+        }
+    }
+
+    private function assertAlias(object $gate): void
+    {
+        $indices = $this->client->indices()->get(['index' => $gate->alias_name])->asArray();
+        $active = $indices[$gate->active] ?? [];
+        if (count($indices) !== 1 || ($active['settings']['index']['uuid'] ?? null) !== $gate->active_uuid
+            || ($active['aliases'][$gate->alias_name]['is_write_index'] ?? false) !== true
+            || !isset($active['aliases'][$gate->alias_name . '-epoch-' . $gate->generation])) {
+            throw new \RuntimeException('Unexpected catalog write alias.');
+        }
+    }
+
     private function deliver(\PDO $session, object $gate): bool
     {
         $session->beginTransaction();
@@ -45,13 +80,10 @@ final readonly class ProductSync
 
                 return false;
             }
-            $body = '{}';
-            if (!$state->tombstone) {
-                $product = $session->prepare('SELECT * FROM public.products WHERE id=?');
-                $product->execute([$state->product_id]);
-                $row = $product->fetch(\PDO::FETCH_ASSOC) ?: throw new \RuntimeException('Missing catalog product.');
-                $body = $this->documents->build((new Product())->newFromBuilder($row));
-            }
+            $product = $session->prepare('SELECT * FROM public.products WHERE id=?');
+            $product->execute([$state->product_id]);
+            $row = $product->fetch(\PDO::FETCH_ASSOC);
+            $body = $row === false ? '{}' : $this->documents->build((new Product())->newFromBuilder($row));
             $session->prepare("UPDATE public.catalog_search_state SET available_at=statement_timestamp() + interval '60 seconds' WHERE product_id=?")
                 ->execute([$state->product_id]);
             $session->commit();
@@ -63,13 +95,7 @@ final readonly class ProductSync
         }
 
         try {
-            $indices = $this->client->indices()->get(['index' => $gate->alias_name])->asArray();
-            $active = $indices[$gate->active] ?? [];
-            if (count($indices) !== 1 || ($active['settings']['index']['uuid'] ?? null) !== $gate->active_uuid
-                || ($active['aliases'][$gate->alias_name]['is_write_index'] ?? false) !== true
-                || !isset($active['aliases'][$gate->alias_name . '-epoch-' . $gate->generation])) {
-                throw new \RuntimeException('Unexpected catalog write alias.');
-            }
+            $this->assertAlias($gate);
             // Keep the external version of a deletion indefinitely, beyond Elasticsearch gc_deletes.
             $response = $this->client->index(['index' => $gate->alias_name, 'require_alias' => true, 'id' => $state->product_id,
                 'version' => $state->revision, 'version_type' => 'external_gte', 'body' => $body])->asArray();

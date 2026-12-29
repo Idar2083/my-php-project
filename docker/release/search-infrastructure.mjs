@@ -264,7 +264,7 @@ export function prepareCatalogAccess(runtime, services, container) {
     const role = env.ELASTICSEARCH_USERNAME
     const indices = service === 'php' ? [{ names: [names[1]], privileges: ['read'] }] : service === 'catalog-maintenance'
       ? [{ names: [...names, names[1] + '-*'], privileges: ['all'] }]
-      : [{ names: [names[1]], privileges: ['index'] }, { names: [...names, names[1] + '-*'], privileges: ['view_index_metadata'] }]
+      : [{ names: [names[1]], privileges: ['index', 'read'] }, { names: [...names, names[1] + '-*'], privileges: ['view_index_metadata'] }]
     for (const [resource, body] of [['role', { indices }], ['user', { password: env.ELASTICSEARCH_USER_PASSWORD, roles: [role] }]]) {
       const path = join(runtime.directory, role + '-' + resource + '.json')
       if (!fs.existsSync(path)) savePlan(path, runtime.directory, body)

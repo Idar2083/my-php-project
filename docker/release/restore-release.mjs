@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { containerEnvironment, renderedEnvironment, assertOperationLock, checkBackupCandidate, identity, persist, readState, recoveryTransition } from './state.mjs'
 import { configurationHash, jsonHash, privateDirectory, savePlan } from './coordinator.mjs'
 import { config, verifyBackup } from './backup.mjs'
-import { digest, ensure, readJson, verifyFiles } from './backup-format.mjs'
+import { digest, ensure, readJson, stoppedWriter, verifyFiles } from './backup-format.mjs'
 import { recoverRelease } from './recovery.mjs'
 import { deploymentModel } from './release-run.mjs'
 import { applicationServices, descriptor, ReleaseRuntime } from './release-runtime.mjs'
@@ -86,6 +86,7 @@ export function restoreRelease(directory, manifest, bundle, runtime, backupRoot,
   const plan = readJson(rootPlan), recovery = readJson(plan.recovery_plan), initial = plan.initial_state
   ensure(initial.operation?.phase === 'recovery_required' && identity(initial.operation.manifest) === identity(manifest) &&
     sourceBundle === plan.source_bundle && sourceRuntime === plan.source_runtime, 'RESTORE_PLAN_CONFLICT')
+  ensure(isDeepStrictEqual(plan.source.postgres, recovery.source.postgres), 'RESTORE_SOURCE_CHANGED')
   const metadata = verifyBackup(recovery.backup_path, driver.backup)
   checkBackupCandidate(recovery.backup_state, manifest, metadata)
   const id = jsonHash([identity(manifest), initial.revision, attempt])
@@ -120,13 +121,35 @@ export function restoreRelease(directory, manifest, bundle, runtime, backupRoot,
     (sourceProfile?.mode !== 'split' || archivedProfile.runtime_password === sourceProfile.runtime_password), 'RESTORE_CREDENTIAL_MODE_MISMATCH')
   const database = recoveryDatabase(metadata, renderedEnvironment(configuration.services.postgres), archivedProfile, candidate.postgresCredentials?.target)
   const images = { php: driver.image(initial.current.images.php), nginx: driver.image(initial.current.images.nginx) }
-  const model = modelFor(configuration, plan.source, images, id, volumes)
+  const source = { ...plan.source }
+  const worker = source['catalog-worker']
+  if (recovery.added_catalog_worker && (archivedProfile?.mode ?? 'legacy') === 'legacy') {
+    // Only the failed first catalog release introduced this worker. The retained
+    // release has no worker and cannot safely start it against the restored DB.
+    ensure(worker && !worker.running && worker.id === recovery.added_catalog_worker &&
+      isDeepStrictEqual(worker, { ...recovery.source['catalog-worker'], running: false }), 'RESTORE_SOURCE_CHANGED')
+    delete source['catalog-worker']
+  }
+  const model = modelFor(configuration, source, images, id, volumes)
   const modelPath = join(launchFolder, 'compose.json')
   if (!fs.existsSync(modelPath)) savePlan(modelPath, launchFolder, model)
   ensure(isDeepStrictEqual(readJson(modelPath), model), 'RESTORE_LAUNCH_CONFIG_CHANGED')
-  const launch = new RestoreRuntime(driver, launchFolder, { project: initial.project, operation_id: id, source: plan.source,
+  const launch = new RestoreRuntime(driver, launchFolder, { project: initial.project, operation_id: id, source,
     images, volumes, networks: plan.networks, bundle: sourceBundle, compose_sha256: jsonHash(model) })
   launch.check = check
+  if (worker && !source['catalog-worker']) {
+    const removal = join(folder, 'remove-catalog-worker.json')
+    const intent = fs.existsSync(removal) && readJson(removal)
+    if (intent) ensure(isDeepStrictEqual(intent, worker), 'RESTORE_SOURCE_CHANGED')
+    if (!intent || launch.inventory()['catalog-worker']) {
+      const before = new RestoreRuntime(driver, launchFolder, { ...launch.plan, source: plan.source })
+      before.check = check
+      const item = before.guard()['catalog-worker']
+      ensure(stoppedWriter(item) && item.Config.Labels['pizza.release-operation'] === identity(manifest), 'RESTORE_SOURCE_CHANGED')
+      if (!intent) savePlan(removal, folder, worker)
+      driver.backup.run(['rm', worker.id])
+    }
+  }
   const stoppedPath = join(folder, 'database-stopped.json')
   if (fs.existsSync(stoppedPath)) {
     const stopped = readJson(stoppedPath)

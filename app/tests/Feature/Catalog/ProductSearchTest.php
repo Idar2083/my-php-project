@@ -18,6 +18,7 @@ final class ProductSearchTest extends TestCase
     public function test_search_validation(): void
     {
         foreach (['a', str_repeat('я', 101), 'а б в г д е ж з и'] as $invalid) {
+            $this->getJson('/api/products?search=' . urlencode($invalid))->assertUnprocessable()->assertJsonValidationErrors('search');
             $this->getJson('/api/products?q=' . urlencode($invalid))->assertUnprocessable()->assertJsonValidationErrors('q');
         }
         foreach ([0, 334] as $page) {
@@ -49,7 +50,7 @@ final class ProductSearchTest extends TestCase
             $cheap = $products->last();
             $cheap->update(['price' => 5]);
             $products->push(Product::factory()->create(['name' => 'Маргарита', 'description' => 'Базилик', 'category' => 'drink']));
-            $pepperoni = Product::factory()->create(['name' => 'Пепперони', 'description' => 'Сыр']);
+            $pepperoni = Product::factory()->create(['name' => 'Пепперони', 'description' => 'Пицца с сыром']);
             $orange = Product::factory()->create(['name' => 'Добрый Апельсин', 'description' => 'Сок']);
             $products->push($pepperoni, $orange);
             $bulk = [];
@@ -59,6 +60,10 @@ final class ProductSearchTest extends TestCase
             }
             $result = $client->bulk(['index' => $index, 'refresh' => 'true', 'body' => $bulk])->asArray();
             self::assertFalse($result['errors']);
+            foreach (['search=пица', 'q=пица', 'search=пица&q=Базилик'] as $parameters) {
+                $this->getJson('/api/products?' . $parameters)->assertOk()
+                    ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $pepperoni->id);
+            }
             foreach (['ПЕ', 'Пеперони'] as $query) {
                 $this->getJson('/api/products?q=' . urlencode($query))->assertOk()
                     ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $pepperoni->id);

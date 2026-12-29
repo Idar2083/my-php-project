@@ -48,29 +48,10 @@ test('real empty PostgreSQL bootstrap, Redis isolation lock, backup, readiness a
   fs.writeFileSync(releaseCompose, fs.readFileSync(releaseCompose, 'utf8').replace('  nginx:', '  nginx:\n    ports: !override\n      - "127.0.0.1::80"'))
   const coordinator = new URL('./coordinator-docker.mjs', import.meta.url).href
   const bootstrap = new URL('./bootstrap.mjs', import.meta.url).href
-  // No bind mounts in a release bundle. Stage the release SQL and private
-  // psql input separately, outside the bundle and the child process arguments.
-  const sql = join(directory, 'provision.sql')
-  const input = join(directory, 'passwords')
-  const body = fs.readFileSync(new URL('app/database/postgresql/catalog-change-body.sql', root), 'utf8').replaceAll('\r\n', '\n')
-  fs.writeFileSync(sql, ['docker/release/postgresql/prepare.sql', 'app/database/postgresql/table-access.sql',
-    'docker/release/postgresql/verify.sql'].map(file => fs.readFileSync(new URL(file, root), 'utf8')).join('\n'))
-  fs.writeFileSync(input, [target.runtime_password, target.migrator_password, target.catalog_worker_password]
-    .map(value => (value + '\n').repeat(2)).join(''), { mode: 0o600 })
   const script = `import {DockerCoordinator} from ${JSON.stringify(coordinator)};
     import {bootstrapRelease} from ${JSON.stringify(bootstrap)};
     class LocalCoordinator extends DockerCoordinator {
       images(manifest){super.images(manifest,false)}
-      quiesced() {
-        super.quiesced()
-        if (this.prepared) return
-        const pg = this.backup.config.postgres_container
-        this.backup.run(['cp', ${JSON.stringify(sql)}, pg + ':/tmp/provision.sql'])
-        this.backup.run(['exec', '-i', pg, 'psql', '-XqwAt', '-U', 'bootstrap_test', '-d', 'bootstrap_test',
-          '-1', '-v', 'ON_ERROR_STOP=1', '-v', 'mode=prepare', '-v', 'prepare=true',
-          '-v', 'catalog_body=' + ${JSON.stringify(body)}, '-f', '/tmp/provision.sql'], {input: ${JSON.stringify(input)}})
-        this.prepared = true
-      }
     }
     const driver=new LocalCoordinator({schema_version:1,project:${JSON.stringify(project)},postgres_container:'0'.repeat(64),minio_container:'0'.repeat(64),utility_image:'sha256:'+'0'.repeat(64),reserve_bytes:67108864});
     try {bootstrapRelease(${JSON.stringify(stateDirectory)},${JSON.stringify(manifest)},${JSON.stringify(bundle)},${JSON.stringify(runtime)},${JSON.stringify(backupRoot)},driver)}

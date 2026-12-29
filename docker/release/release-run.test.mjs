@@ -29,6 +29,8 @@ function execute(directory, operation = 'continueRelease', code = '', repair = f
       import {fixtureFailure} from ${JSON.stringify(new URL('./release-test-diagnostics.mjs', import.meta.url).href)};
       import {releaseFailureDiagnostic} from ${JSON.stringify(new URL('./deploy-bundle.mjs', import.meta.url).href)};
       import {backupRelease} from ${JSON.stringify(coordinator)};
+      import {restoreRelease} from ${JSON.stringify(new URL('./restore-release.mjs', import.meta.url).href)};
+      import {FakeRestoreData} from ${JSON.stringify(new URL('./restore-test-support.mjs', import.meta.url).href)};
       import {recoverRelease} from ${JSON.stringify(new URL('./recovery.mjs', import.meta.url).href)};
       import {continueRelease} from ${JSON.stringify(continuation)};
       import {FakeReleaseDriver} from ${JSON.stringify(support)};
@@ -637,7 +639,12 @@ function postgresFixtureDriver(driver, Coordinator) {
       driver.hit('after-projection')
       return ''
     }
-    if (['stop', 'start'].includes(args[0]) && args.at(-1) === pg.Id) {
+    if (args[0] === 'rm' && args.at(-1) === value.containers['catalog-worker']?.Id) {
+      const result = run(args)
+      driver.hit('removed-catalog-worker')
+      return result
+    }
+    if (!value.restoreMode && ['stop', 'start'].includes(args[0]) && args.at(-1) === pg.Id) {
       if (args[0] === 'stop') {
         Object.assign(pg.State, { Status: 'exited', Running: false, FinishedAt: '2026-12-22T01:00:00Z' })
       } else {
@@ -751,6 +758,144 @@ for (const interruption of [null, 'postgres-repair-intent.json', 'configured', '
     }
   }))
 }
+
+function restoreAfterRepair(directory) {
+  return execute(directory, 'restoreCandidate', `
+    const settings=directory+'/restore-original-settings.json'
+    if (!fs.existsSync(settings)) fs.writeFileSync(settings, JSON.stringify(driver.backup.config))
+    driver.backup.config=JSON.parse(fs.readFileSync(settings))
+    driver.restoreData=(path,plan)=>new FakeRestoreData(driver,path,plan)
+    const check=driver.check.bind(driver)
+    driver.check=(state,m,...rest)=>{
+      const model=check(state,m,...rest)
+      if(m.pipeline_id==='122') {
+        delete model.services.elasticsearch
+        delete model.postgresCredentials
+        delete model.services.postgres.command
+        model.services.postgres.volumes=[{type:'volume',source:'pg',target:'/var/lib/postgresql/data'}]
+        model.services.minio.volumes=[{type:'volume',source:'files',target:'/data'}]
+        model.volumes={pg:{name:'pizza-backup-test_pg'},files:{name:'pizza-backup-test_files'}}
+      }
+      return model
+    }
+    const restoreCandidate=(dir,m,b,r,root,driver)=>restoreRelease(dir,m,b,r,root,'source-bundle','source-runtime',driver)
+  `)
+}
+
+test('verified PostgreSQL repair resumes continue after a failed application start', () => postgresFixture(directory => {
+  assert.equal(repairDatabase(directory).status, 0)
+  change(directory, { fail: 'start:php' })
+  assert.equal(execute(directory).status, 1)
+  assert.equal(state(directory).operation.phase, 'starting')
+  change(directory, { fail: null })
+  const resumed = execute(directory)
+  assert.equal(resumed.status, 0, resumed.stderr)
+  assert.deepEqual(state(directory).current, manifest)
+  for (const step of ['migration', 'start-postgres', 'after-start:php']) {
+    assert.equal(read(directory).calls.filter(call => call === step).length, 1)
+  }
+}))
+
+test('verified PostgreSQL repair permits restore-release after a failed start and interrupted recovery', () => postgresFixture((directory, launch) => {
+  assert.equal(repairDatabase(directory).status, 0)
+  change(directory, { fail: 'start:php' })
+  assert.equal(execute(directory).status, 1)
+  assert.ok(read(directory).calls.includes('start:php'))
+  change(directory, { fail: null, restoreMode: true, kill: 'after-restore-database' })
+  const interrupted = restoreAfterRepair(directory)
+  assert.equal(interrupted.signal, 'SIGKILL', interrupted.stderr + JSON.stringify(read(directory).calls.slice(-8)))
+  const recovery = join(directory, 'recovery-' + identity(manifest))
+  const source = JSON.parse(fs.readFileSync(join(recovery, 'plan.json'))).source.postgres
+  const verified = JSON.parse(fs.readFileSync(join(launch, 'postgres-repair-verified.json')))
+  assert.deepEqual(source, { ...JSON.parse(fs.readFileSync(join(launch, 'plan.json'))).source.postgres, started_at: verified.started_at })
+  change(directory, { kill: null })
+  const restored = restoreAfterRepair(directory)
+  assert.equal(restored.status, 0, restored.stderr)
+  assert.deepEqual(state(directory).current, baseline.current)
+  assert.equal(state(directory).operation, null)
+  assert.equal(read(directory).calls.filter(call => call === 'restore-database').length, 1)
+  assert.equal(read(directory).containers['catalog-worker'], undefined)
+}))
+
+test('verified PostgreSQL repair permits immediate restore-release', () => postgresFixture(directory => {
+  assert.equal(repairDatabase(directory).status, 0)
+  change(directory, { restoreMode: true })
+  for (let i = 0; i < 2; i++) {
+    const result = restoreAfterRepair(directory)
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(state(directory).current, baseline.current)
+    assert.equal(state(directory).operation, null)
+  }
+  assert.equal(read(directory).calls.filter(call => call === 'restore-database').length, 1)
+}))
+
+test('verified PostgreSQL repair resumes worker cleanup without adopting a replacement', () => postgresFixture(directory => {
+  assert.equal(repairDatabase(directory).status, 0)
+  const worker = read(directory).containers['catalog-worker']
+  change(directory, { restoreMode: true, kill: 'removed-catalog-worker' })
+  assert.equal(restoreAfterRepair(directory).signal, 'SIGKILL')
+  const containers = read(directory).containers
+  assert.ok(!containers['catalog-worker'])
+  const replacement = { ...worker, Id: 'e'.repeat(64) }
+  change(directory, { kill: null, containers: { ...containers, 'catalog-worker': replacement } })
+  assert.equal(restoreAfterRepair(directory).status, 1)
+  assert.deepEqual(read(directory).containers['catalog-worker'], replacement)
+  assert.ok(!read(directory).calls.includes('restore-database'))
+  change(directory, { containers })
+  const resumed = restoreAfterRepair(directory)
+  assert.equal(resumed.status, 0, resumed.stderr)
+  assert.equal(read(directory).calls.filter(call => call === 'removed-catalog-worker').length, 1)
+}))
+
+test('recovery rejects an unrecorded PostgreSQL restart without a repair journal', () => postgresFixture(directory => {
+  const value = read(directory)
+  value.containers.postgres.State.StartedAt = '2026-12-22T01:01:00Z'
+  change(directory, { containers: value.containers, calls: [], restoreMode: true })
+  assert.equal(execute(directory).status, 1)
+  assert.equal(restoreAfterRepair(directory).status, 1)
+  assert.ok(read(directory).containers.elasticsearch)
+  assert.equal(state(directory).operation.phase, 'starting')
+}))
+
+test('recovery rejects incomplete, stale or inconsistent PostgreSQL repair evidence', () => postgresFixture((directory, launch) => {
+  assert.equal(repairDatabase(directory).status, 0)
+  const initial = state(directory)
+  const containers = read(directory).containers
+  const recovery = join(directory, 'recovery-' + identity(manifest))
+  change(directory, { calls: [], restoreMode: true })
+  for (const [step, patch] of [
+    ['verified', null],
+    ['verified', receipt => { receipt.stopped = '0'.repeat(64) }],
+    ['intent', receipt => { receipt.binding = '0'.repeat(64) }],
+    ['configured', receipt => { receipt.intent = '0'.repeat(64) }],
+    ['stopped', receipt => { receipt.finished_at = '2027-01-01T00:00:00Z' }],
+  ]) {
+    const path = join(launch, 'postgres-repair-' + step + '.json')
+    const original = fs.readFileSync(path), receipt = JSON.parse(original)
+    if (patch) {
+      patch(receipt)
+      fs.writeFileSync(path, JSON.stringify(receipt))
+    } else fs.unlinkSync(path)
+    assert.equal(restoreAfterRepair(directory).status, 1)
+    fs.writeFileSync(path, original)
+    assert.ok(!fs.existsSync(join(recovery, 'plan.json')))
+  }
+  for (const patch of [
+    pg => { pg.State.StartedAt = '2026-12-22T01:02:00Z' },
+    pg => { pg.Id = 'f'.repeat(64) },
+    pg => { pg.Mounts = [{ Name: 'another-cluster' }] },
+    pg => { pg.Image = 'sha256:' + 'a'.repeat(64) },
+  ]) {
+    const changed = structuredClone(containers)
+    patch(changed.postgres)
+    change(directory, { containers: changed })
+    assert.equal(restoreAfterRepair(directory).status, 1)
+    assert.ok(!fs.existsSync(join(recovery, 'plan.json')))
+  }
+  assert.deepEqual(state(directory), initial)
+  assert.ok(read(directory).containers.elasticsearch)
+  assert.ok(!read(directory).calls.includes('restore-database'))
+}))
 
 test('PostgreSQL repair refuses state, plan and migration conflicts before configuration', () => postgresFixture((directory, launch) => {
   for (const [path, patch] of [

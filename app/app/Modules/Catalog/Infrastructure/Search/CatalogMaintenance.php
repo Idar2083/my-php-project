@@ -14,8 +14,9 @@ final readonly class CatalogMaintenance
     {
     }
 
-    public function run(bool $reindex, bool $recover, bool $rollback = false): void
+    public function run(bool $reindex, bool $recover, bool $rollback = false): ReconciliationStats
     {
+        $stats = new ReconciliationStats();
         // Pin a single backend. Laravel's transparent reconnect must never substitute a lock owner.
         $db = DB::connection()->getPdo();
         if (!$db->query('SELECT pg_try_advisory_lock(155, 2)')->fetchColumn()) {
@@ -40,7 +41,7 @@ final readonly class CatalogMaintenance
             if ($state->phase === 'idle') {
                 $this->assertActive($state->active, $state->active_uuid, $alias, $state->generation);
                 if ($recover && !$state->paused) {
-                    return;
+                    return $stats;
                 }
                 $token = bin2hex(random_bytes(16));
                 $target = $reindex ? $alias . '-' . $token : $state->active;
@@ -69,13 +70,13 @@ final readonly class CatalogMaintenance
                 $progress = $db->prepare('UPDATE public.catalog_search_control SET cursor_id=? WHERE id=1');
                 $this->projection->scan($db, $state->target, $state->cursor_id, static function (int $id) use ($progress): void {
                     $progress->execute([$id]);
-                }, false);
+                }, false, $stats);
                 $db->exec("UPDATE public.catalog_search_control SET paused=true, phase='cutover' WHERE id=1");
             }
             // A killed backend releases this session lock; the committed pause remains.
             $db->query('SELECT pg_advisory_lock(155, 1)');
             try {
-                $this->finish($db);
+                $this->finish($db, $stats);
             } finally {
                 $db->query('SELECT pg_advisory_unlock(155, 1)');
             }
@@ -87,9 +88,11 @@ final readonly class CatalogMaintenance
         } finally {
             $db->query('SELECT pg_advisory_unlock(155, 2)');
         }
+
+        return $stats;
     }
 
-    private function finish(\PDO $db): void
+    private function finish(\PDO $db, ReconciliationStats $stats): void
     {
         $s = $this->state($db);
         if ($s->phase !== 'cutover' || !$s->paused) {
@@ -104,12 +107,15 @@ final readonly class CatalogMaintenance
 
             return;
         }
-        $this->assertActive($s->active, $s->active_uuid, $s->alias_name, $s->generation);
+        // A lost response can leave the alias on the target after ROLLBACK PREPARED.
+        // Recheck the same generation and rescan writes made while the worker was paused.
+        if ($moving && $this->owner($s->alias_name, true) === $s->target) {
+            $this->assertPublished($s);
+        } else {
+            $this->assertActive($s->active, $s->active_uuid, $s->alias_name, $s->generation);
+        }
         if ($moving) {
-            $block = $this->client->indices()->addBlock(['index' => $s->active, 'block' => 'write'])->asArray();
-            if (!$block['acknowledged'] || !$block['shards_acknowledged']) {
-                throw new \RuntimeException('Catalog source write block is unconfirmed.');
-            }
+            $this->blockSource($s);
         }
         $db->beginTransaction();
         $db->exec('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
@@ -120,7 +126,7 @@ final readonly class CatalogMaintenance
         }
         $this->indices->verify($s->target);
         try {
-            $this->verify($db, $s->target);
+            $this->verify($db, $s->target, $stats);
         } catch (CatalogGenerationMismatch $error) {
             if ($moving) {
                 throw $error;
@@ -134,7 +140,8 @@ final readonly class CatalogMaintenance
             $this->indices->create($s->alias_name . '-' . $token);
             $db->prepare("UPDATE public.catalog_search_control SET phase='cutover', target_uuid=? WHERE id=1")
                 ->execute([$this->uuid($s->alias_name . '-' . $token)]);
-            $this->finish($db);
+            $stats->checked = 0;
+            $this->finish($db, $stats);
 
             return;
         }
@@ -154,7 +161,38 @@ final readonly class CatalogMaintenance
         $this->publishPrepared($db, $s, $gid);
     }
 
+    private function blockSource(object $s): void
+    {
+        $info = $this->client->indices()->getSettings(['index' => $s->active])->asArray();
+        $settings = $info[$s->active]['settings']['index'] ?? [];
+        if (($settings['uuid'] ?? null) !== $s->active_uuid) {
+            throw new \RuntimeException('Catalog source replaced during cutover.');
+        }
+        // Repeating addBlock on a verified block does not acknowledge shards again.
+        if (($settings['blocks']['write'] ?? null) === 'true' && ($settings['verified_read_only'] ?? null) === 'true') {
+            return;
+        }
+        $block = $this->client->indices()->addBlock(['index' => $s->active, 'block' => 'write'])->asArray();
+        if (!$block['acknowledged'] || !$block['shards_acknowledged']) {
+            throw new \RuntimeException('Catalog source write block is unconfirmed.');
+        }
+    }
+
     private function publishPrepared(\PDO $db, object $s, string $gid): void
+    {
+        try {
+            $this->publish($s);
+        } catch (\Throwable $error) {
+            // Only the pending resume is rolled back. The committed cutover intent
+            // fences workers even if Elasticsearch already applied the alias change.
+            $db->exec('ROLLBACK PREPARED ' . $db->quote($gid));
+
+            throw $error;
+        }
+        $db->exec('COMMIT PREPARED ' . $db->quote($gid));
+    }
+
+    private function publish(object $s): void
     {
         if ($this->uuid($s->target) !== $s->target_uuid || $this->uuid($s->active) !== $s->active_uuid) {
             throw new \RuntimeException('Catalog generation replaced during publication.');
@@ -168,16 +206,20 @@ final readonly class CatalogMaintenance
                 ['add' => ['index' => $s->target, 'alias' => $this->marker($s->alias_name, $s->operation)]],
             ]);
         }
+        $this->assertPublished($s);
+    }
+
+    private function assertPublished(object $s): void
+    {
         $this->assertActive($s->target, $s->target_uuid, $s->alias_name, $s->operation);
         if ($this->owner($this->marker($s->alias_name, $s->generation)) !== null) {
             throw new \RuntimeException('Source generation marker is still present.');
         }
-        $db->exec('COMMIT PREPARED ' . $db->quote($gid));
     }
 
-    private function verify(\PDO $db, string $index): void
+    private function verify(\PDO $db, string $index, ReconciliationStats $stats): void
     {
-        $this->projection->scan($db, $index, null, static fn (): null => null, true);
+        $this->projection->scan($db, $index, null, static fn (): null => null, true, $stats);
         $this->projection->verifyInventory($db, $index);
     }
 

@@ -52,8 +52,8 @@ services:
         DB_HOST: postgres
         DB_PORT: 5432
         DB_DATABASE: ${POSTGRES_DB}
-        DB_USERNAME: ${POSTGRES_USER}
-        DB_PASSWORD: ${POSTGRES_PASSWORD}
+        DB_USERNAME: pizza_runtime
+        DB_PASSWORD: ${CATALOG_RUNTIME_PASSWORD:-}
 
         REDIS_HOST: redis
         REDIS_PORT: 6379

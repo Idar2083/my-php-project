@@ -29,14 +29,16 @@ class ProductController extends Controller
 
     public function index(Request $request): AnonymousResourceCollection
     {
+        $searchRules = ['nullable', 'string', 'between:2,100', 'regex:/^\s*(?:\S+\s+){0,7}\S+\s*$/uD'];
         $request->validate([
-            'q' => ['nullable', 'string', 'between:2,100', 'regex:/^\s*(?:\S+\s+){0,7}\S+\s*$/uD'],
+            'search' => $searchRules,
+            'q' => $searchRules,
             'page' => ['sometimes', 'integer', 'between:1,333'],
             'category' => ['sometimes', 'string', 'in:pizza,drink,snack,dessert'],
             'sort' => ['sometimes', 'string', 'in:default,price-asc,price-desc'],
         ]);
 
-        $query = (string) $request->string('q')->trim();
+        $query = (string) $request->string($request->has('search') ? 'search' : 'q')->trim();
         $page = $request->integer('page', 1);
         $category = (string) $request->string('category');
         $sort = (string) $request->string('sort', 'default');

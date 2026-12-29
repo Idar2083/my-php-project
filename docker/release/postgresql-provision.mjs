@@ -7,6 +7,26 @@ import { checkCredentialContract, readCredentialContract } from './state.mjs'
 const files = ['./postgresql/prepare.sql', '../../app/database/postgresql/table-access.sql', './postgresql/verify.sql']
   .map(path => fileURLToPath(new URL(path, import.meta.url)))
 
+const logins = ['runtime', 'migrator', 'catalog_worker']
+const passwordInput = target => logins.map(key => (target[key + '_password'] + '\n').repeat(2)).join('')
+const catalogBody = () => readFileSync(new URL('../../app/database/postgresql/catalog-change-body.sql', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+
+// Bootstrap owns a new cluster without a published port. Run the same transaction
+// inside PostgreSQL, reserving stdin for psql's private password confirmations.
+export function provisionBootstrapDatabase(backup, target, mode) {
+  if (!['prepared', 'split'].includes(target?.mode) || !['prepare', 'verify'].includes(mode)) {
+    throw new Error('CATALOG_POSTGRES_REQUIRED')
+  }
+  const sql = files.map(path => readFileSync(path, 'utf8')).join('\n')
+  const result = spawnSync('docker', ['exec', '-i', backup.config.postgres_container, 'bash', '-ec',
+    'exec psql -XqwAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -1 -v ON_ERROR_STOP=1 ' +
+    '-v "mode=$1" -v "prepare=$2" -v "catalog_body=$3" -f <(printf "%s\\n" "$4")',
+    'provision', mode, String(mode === 'prepare'), catalogBody(), sql], {
+    env: backup.env, input: mode === 'prepare' ? passwordInput(target) : '', timeout: 120000,
+  })
+  if (result.status !== 0) throw new Error('CATALOG_POSTGRES_UNVERIFIED')
+}
+
 export function provision(mode, runtime, manifest, env = process.env) {
   if (!['prepare', 'verify'].includes(mode)) throw new Error('Expected prepare or verify')
   const contract = readCredentialContract(runtime, manifest)
@@ -29,7 +49,6 @@ export function provision(mode, runtime, manifest, env = process.env) {
       detached: true, timeout: 120000,
     })
   }
-  const logins = ['runtime', 'migrator', 'catalog_worker']
   function authenticate(user, password) {
     // Reject trust/peer authentication: a successful connection must prove the credential.
     const query = ['-c', 'SELECT session_user']
@@ -52,9 +71,9 @@ export function provision(mode, runtime, manifest, env = process.env) {
   // psql reads SQL from files and \password confirmations from its private stdin.
   // libpq creates the SCRAM verifier, so SQL statements contain no plaintext passwords.
   const input = mode === 'prepare' && existing.stdout.trim() === 'f'
-    ? logins.map(key => (contract.target[key + '_password'] + '\n').repeat(2)).join('') : ''
+    ? passwordInput(contract.target) : ''
   const result = psql(PGUSER, PGPASSWORD, ['-1', '-v', 'mode=' + mode, '-v', 'prepare=' + (mode === 'prepare'),
-    '-v', 'catalog_body=' + readFileSync(new URL('../../app/database/postgresql/catalog-change-body.sql', import.meta.url), 'utf8').replaceAll('\r\n', '\n'),
+    '-v', 'catalog_body=' + catalogBody(),
     ...files.flatMap(path => ['-f', path])], input)
   if (result.status !== 0) {
     // Never echo a server query, DETAIL, context, arguments or password prompt.
