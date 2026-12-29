@@ -1,7 +1,9 @@
+import { checkMount, prepareCatalogAccess, search } from './search-infrastructure.mjs'
 import fs from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { checkApplicationCredentials, containerEnvironment, credentialLabel, credentialPasswords } from './state.mjs'
 import { ensure, readJson } from './backup-format.mjs'
 import { jsonHash, savePlan } from './coordinator.mjs'
 
@@ -10,6 +12,7 @@ export const infrastructureServices = ['postgres', 'redis', 'rabbitmq', 'minio']
 const migrationService = 'release-migration'
 const label = 'pizza.release-operation'
 const scheduler = 'report-scheduler'
+const postgresSteps = ['postgres-repair-intent', 'postgres-repair-configured', 'postgres-repair-stopped', 'postgres-repair-verified']
 const repairIntent = 'scheduler-healthcheck-repair'
 const repairLabel = 'pizza.scheduler-healthcheck-repair'
 const correctedProbe = ['CMD', 'php', '-r', String.raw`if (str_replace("\0", " ", file_get_contents("/proc/1/cmdline")) !== "php /usr/local/bin/scheduler.php ") exit(1); foreach (explode(" ", trim(file_get_contents("/proc/1/task/1/children"))) as $pid) { $args = explode("\0", (string) @file_get_contents("/proc/$pid/cmdline")); if (in_array("queue:work", $args, true) && in_array("--queue=payments", $args, true)) exit(0); } exit(1);`]
@@ -26,7 +29,13 @@ export function descriptor(container) {
 }
 
 export class ReleaseRuntime {
-  constructor(driver, directory, plan) { this.driver = driver; this.directory = directory; this.plan = plan }
+  constructor(driver, directory, plan, configuration) {
+    this.driver = driver
+    this.directory = directory
+    this.plan = plan
+    this.passwords = credentialPasswords(configuration)
+  }
+  describe(item) { return descriptor(item) }
   readOriginal(name) {
     const path = join(this.directory, name + '.json')
     return fs.lstatSync(path, { throwIfNoEntry: false }) === undefined ? null : readJson(path)
@@ -83,6 +92,101 @@ export class ReleaseRuntime {
     ensure(stopped?.Id === old.Id && stopped.State.Status === 'exited' && !stopped.State.Running, 'SCHEDULER_REPAIR_STOP_FAILED')
     this.driver.backup.run(['rm', stopped.Id], { discardOutput: true })
   }
+  hasPostgresRepair() {
+    return postgresSteps.some(name => fs.lstatSync(join(this.directory, name + '.json'), { throwIfNoEntry: false }))
+  }
+  checkPostgresRepair(configuration, repair) {
+    const [intent, configured, stopped, verified] = postgresSteps
+    const [before, ready, down, done] = postgresSteps.map(name => {
+      const path = join(this.directory, name + '.json')
+      if (!fs.lstatSync(path, { throwIfNoEntry: false })) return null
+      const value = readJson(path)
+      ensure(value && typeof value === 'object', 'POSTGRES_REPAIR_CONFLICT')
+      return value
+    })
+    const source = this.plan.source.postgres, db = this.driver.backup
+    const migration = this.read('migration-completed')
+    ensure(source.running && source.id === db.config.postgres_container && this.plan.search && migration &&
+      configuration.postgresCredentials?.source.mode === 'legacy' && configuration.postgresCredentials.target.mode === 'prepared' &&
+      isDeepStrictEqual(configuration.services.postgres.command, ['postgres', '-c', 'max_prepared_transactions=1']) &&
+      !this.read('create-intent-postgres') && !this.read('created-postgres'), 'POSTGRES_REPAIR_NOT_APPLICABLE')
+    const binding = jsonHash([this.plan, migration])
+    ensure((!before || before.binding === binding) && (!ready || (before && ready.intent === jsonHash(before))) &&
+      (!down || (ready && down.configured === jsonHash(ready))) && (!done || (down && done.stopped === jsonHash(down))),
+    'POSTGRES_REPAIR_CONFLICT')
+    ensure(repair || done, 'POSTGRES_REPAIR_REQUIRED')
+    if (repair) ensure(!this.read('catalog-projected') && this.read('created-catalog-worker') &&
+      [...applicationServices, 'catalog-worker'].every(name => !this.read('start-intent-' + name)), 'POSTGRES_REPAIR_NOT_APPLICABLE')
+
+    // While repairing, guard still checks every other descriptor, network and receipt.
+    // Accept a stopped container only after configuration, a new start only after a clean stop.
+    const inspect = () => {
+      const item = db.inspect(source.id)
+      const started = item.State.StartedAt
+      if (done) ensure(done.started_at === started, 'POSTGRES_REPAIR_CONFLICT')
+      if (!item.State.Running) {
+        ensure(repair && this.read(configured) && !done && started === source.started_at &&
+          item.State.Status === 'exited' && item.State.ExitCode === 0, 'POSTGRES_REPAIR_CONFLICT')
+      } else if (started !== source.started_at) {
+        const stop = this.read(stopped)
+        ensure(stop && Date.parse(started) >= Date.parse(stop.finished_at) &&
+          Date.parse(stop.finished_at) >= Date.parse(source.started_at), 'POSTGRES_REPAIR_CONFLICT')
+      }
+      const expected = { ...source, running: item.State.Running, started_at: started }
+      ensure(isDeepStrictEqual(descriptor(item), expected), 'SOURCE_CONTAINER_CHANGED')
+      this.postgresSource = expected
+      const services = this.guard()
+      if (repair) ensure([...applicationServices, 'catalog-worker'].every(name => !services[name]?.State.Running),
+        'POSTGRES_REPAIR_NOT_APPLICABLE')
+      this.migrationCompleted()
+      return item
+    }
+    const projection = this.read('catalog-projection-intent')
+    if (projection) ensure(!repair && done && projection.operation_id === this.plan.operation_id, 'POSTGRES_REPAIR_CONFLICT')
+    const evidence = () => {
+      const { active, configured: setting, paused, busy, catalog, products, ...database } = this.driver.postgresEvidence()
+      ensure(database.cluster && database.database && database.migrations && database.roles?.security_sha256 &&
+        (projection || (paused && !busy && catalog && products)), 'POSTGRES_REPAIR_DATABASE_CHANGED')
+      const record = { binding, database: jsonHash(database), catalog: jsonHash([catalog, products]) }
+      if (before) ensure(before.database === record.database && (projection || before.catalog === record.catalog),
+        'POSTGRES_REPAIR_DATABASE_CHANGED')
+      return { active, setting, record }
+    }
+    let item = inspect()
+    if (item.State.Running && item.State.StartedAt === source.started_at) {
+      ensure(repair && !down && item.State.Health?.Status === 'healthy', 'POSTGRES_REPAIR_CONFLICT')
+      const { active, setting, record } = evidence()
+      ensure(active === 0 && (setting === null || (before && setting === '1')), 'POSTGRES_REPAIR_SETTING')
+      this.record(intent, record)
+      if (setting === null) {
+        ensure(!ready, 'POSTGRES_REPAIR_CONFLICT')
+        this.driver.configurePreparedTransactions()
+      }
+      const staged = evidence()
+      ensure(staged.active === 0 && staged.setting === '1' && isDeepStrictEqual(staged.record, record), 'POSTGRES_REPAIR_SETTING')
+      this.record(configured, { intent: jsonHash(record) })
+      inspect()
+      db.run(['stop', '--timeout', '-1', source.id])
+      item = inspect()
+    }
+    if (!item.State.Running) {
+      ensure(Date.parse(item.State.FinishedAt) >= Date.parse(source.started_at), 'POSTGRES_REPAIR_CONFLICT')
+      this.record(stopped, { configured: jsonHash(this.read(configured)), finished_at: item.State.FinishedAt })
+      db.run(['start', source.id])
+      item = inspect()
+    }
+    ensure(item.State.Running && item.State.StartedAt !== source.started_at, 'POSTGRES_REPAIR_CONFLICT')
+    this.healthy(['postgres'])
+    const checked = evidence()
+    ensure(checked.active === 1 && checked.setting === '1' &&
+      checked.record.database === this.read(intent).database &&
+      (projection || checked.record.catalog === this.read(intent).catalog), 'POSTGRES_REPAIR_SETTING')
+    this.driver.checkCatalogDatabase(configuration)
+    this.guard()
+    const receipt = { stopped: jsonHash(this.read(stopped)), started_at: item.State.StartedAt }
+    if (done) ensure(isDeepStrictEqual(receipt, done), 'POSTGRES_REPAIR_CONFLICT')
+    else this.record(verified, receipt)
+  }
   inventory() {
     const ids = this.driver.backup.run(['ps', '-aq', '--no-trunc', '--filter', `label=com.docker.compose.project=${this.plan.project}`]).split(/\s+/).filter(Boolean)
     const services = {}
@@ -90,16 +194,35 @@ export class ReleaseRuntime {
       const labels = item.Config.Labels
       const name = labels['com.docker.compose.service']
       ensure(labels['com.docker.compose.project'] === this.plan.project &&
-        [...applicationServices, ...infrastructureServices, 'minio-init', migrationService].includes(name) && !services[name], 'RELEASE_TOPOLOGY_CHANGED')
+        ([...applicationServices, ...infrastructureServices, 'catalog-worker', 'minio-init', migrationService].includes(name) ||
+          (name === search && (this.plan.search || this.plan.source?.elasticsearch))) && !services[name], 'RELEASE_TOPOLOGY_CHANGED')
       services[name] = item
     }
     return services
   }
   candidate(item, service) {
-    const config = readJson(join(this.directory, 'compose.json')).services[service]
+    const { services } = readJson(join(this.directory, 'compose.json'))
+    const config = services[service]
+    if (service === search) {
+      ensure(item.Config.Labels[label] === this.plan.operation_id && item.Image === config.image, 'SEARCH_CONTAINER_CHANGED')
+      checkMount(item, this.plan.search.volume)
+      ensure(isDeepStrictEqual(item.Config.Healthcheck?.Test, config.healthcheck.test.map(unescape)), 'SEARCH_HEALTHCHECK_CHANGED')
+      const env = containerEnvironment(item)
+      for (const [key, value] of Object.entries(config.environment || {})) ensure(env[key] === unescape(value), 'SEARCH_ENV_CHANGED')
+      return
+    }
     ensure(item.Config.Labels[label] === this.plan.operation_id && item.Image === this.plan.images[service === 'nginx' ? 'nginx' : 'php'], 'RELEASE_CONTAINER_CHANGED')
     ensure((item.Mounts || []).length === 0, 'UNEXPECTED_APPLICATION_MOUNT')
-    const env = Object.fromEntries((item.Config.Env || []).map(value => { const index = value.indexOf('='); return [value.slice(0, index), value.slice(index + 1)] }))
+    const env = containerEnvironment(item)
+    if (service !== 'nginx') {
+      checkApplicationCredentials(env, this.passwords)
+      ensure(item.Config.Labels[credentialLabel] === config.labels?.[credentialLabel], 'RELEASE_CREDENTIAL_MODE_CHANGED')
+      if (service === migrationService && config.labels?.[credentialLabel]) {
+        for (const key of Object.keys(services.php.environment)) {
+          ensure(Object.hasOwn(config.environment, key) || !Object.hasOwn(env, key), 'RELEASE_MIGRATION_ENVIRONMENT_CHANGED')
+        }
+      }
+    }
     for (const [key, value] of Object.entries(config.environment || {})) ensure(env[key] === unescape(value), 'RELEASE_ENVIRONMENT_CHANGED')
     if (config.command) ensure(isDeepStrictEqual(item.Config.Cmd, config.command.map(unescape)), 'RELEASE_COMMAND_CHANGED')
     if (config.entrypoint) ensure(isDeepStrictEqual(item.Config.Entrypoint, config.entrypoint.map(unescape)), 'RELEASE_ENTRYPOINT_CHANGED')
@@ -109,8 +232,9 @@ export class ReleaseRuntime {
   }
   guard() {
     const services = this.inventory()
-    for (const name of [...Object.keys(this.plan.source), migrationService]) {
+    for (const name of new Set([...Object.keys(this.plan.source), 'catalog-worker', migrationService, ...(this.plan.search ? [search] : [])])) {
       const item = services[name], created = this.read('created-' + name), intent = this.read('create-intent-' + name)
+      if (name === search && !item && this.read('removed-elasticsearch') && !this.plan.source[search]) continue
       if (name === migrationService && !item && this.committed && this.read('cleanup-intent')) continue
       const repairingScheduler = this.schedulerRepair && name === scheduler
       if (repairingScheduler && item?.Id === this.schedulerRepair.old_id) {
@@ -121,14 +245,16 @@ export class ReleaseRuntime {
         'SCHEDULER_REPAIR_SOURCE_CHANGED')
       } else if (created) {
         ensure(item && isDeepStrictEqual({ ...descriptor(item), started_at: '', running: false }, { ...created, started_at: '', running: false }), 'RELEASE_CONTAINER_CHANGED')
-        if (applicationServices.includes(name) || name === migrationService) this.candidate(item, name)
+        if (applicationServices.includes(name) || name === 'catalog-worker' || name === migrationService || name === search) this.candidate(item, name)
       } else if (intent) {
         if (item && item.Id !== this.plan.source[name]?.id) {
           this.candidate(item, name)
           ensure(item.State.Status === 'created', 'UNTRACKED_CONTAINER_START')
         } else if (item) ensure(isDeepStrictEqual(descriptor(item), this.plan.source[name]), 'SOURCE_CONTAINER_CHANGED')
-      } else if (this.plan.source[name] && !(repairingScheduler && !item)) ensure(item && isDeepStrictEqual(descriptor(item), this.plan.source[name]), 'SOURCE_CONTAINER_CHANGED')
-      else ensure(!item, 'UNEXPECTED_MIGRATION_CONTAINER')
+      } else if (this.plan.source[name] && !(repairingScheduler && !item)) {
+        const expected = name === 'postgres' && this.postgresSource ? this.postgresSource : this.plan.source[name]
+        ensure(item && isDeepStrictEqual(descriptor(item), expected), 'SOURCE_CONTAINER_CHANGED')
+      } else ensure(!item, 'UNEXPECTED_MIGRATION_CONTAINER')
       if (!item) continue
       ensure(!item.State.Paused && !item.State.Restarting && !item.State.Dead && !item.State.OOMKilled && (item.RestartCount ?? 0) === 0, 'UNSAFE_RELEASE_CONTAINER')
       const migrationStarted = name === migrationService && this.read('migration-started')
@@ -152,7 +278,7 @@ export class ReleaseRuntime {
     if (this.schedulerRepair && service === scheduler) ensure(item?.Id !== this.schedulerRepair.old_id, 'SCHEDULER_REPAIR_EXPLICIT_RESUME_REQUIRED')
     this.record('create-intent-' + service, { operation_id: this.plan.operation_id, service })
     if (!item || item.Config.Labels[label] !== this.plan.operation_id) {
-      this.compose(['create', '--no-build', '--pull', 'never', service])
+      this.compose(['create', '--no-build', '--pull', 'never', ...(service === search && !this.plan.volumes?.elasticsearch ? ['--no-recreate'] : []), service])
       services = this.guard(); item = services[service]
     }
     ensure(item?.State.Status === 'created', 'RELEASE_CREATE_FAILED')
@@ -232,10 +358,35 @@ export class ReleaseRuntime {
     if (!item && this.committed && this.read('cleanup-intent') && this.read('migration-completed')) return
     ensure(this.read('migration-completed') && isDeepStrictEqual(descriptor(item), this.read('migration-completed')) && item.State.ExitCode === 0 && item.State.Status === 'exited', 'RELEASE_MIGRATION_UNCONFIRMED')
   }
+  startCatalog() {
+    const { services } = readJson(join(this.directory, 'compose.json'))
+    if (!services['catalog-worker']) return
+    const source = this.plan.source['catalog-worker']
+    ensure(!source?.running, 'CATALOG_SOURCE_RUNNING')
+    this.create('catalog-worker')
+    if (!this.read('catalog-projected')) {
+      const inventory = this.guard()
+      prepareCatalogAccess(this, services, inventory.elasticsearch)
+      // This repair begins with a paused, uninitialized catalog. If cutover
+      // committed just before a crash, --recover validates the active generation
+      // instead of publishing a second one.
+      const args = ['run', '--rm', '--no-deps', 'catalog-maintenance']
+      if (this.postgresSource) {
+        this.record('catalog-projection-intent', { operation_id: this.plan.operation_id })
+        args.push('artisan', 'catalog:search-reindex', '--recover')
+      }
+      this.compose(args)
+      this.guard()
+      this.record('catalog-projected', { operation_id: this.plan.operation_id })
+    }
+    this.start('catalog-worker')
+    this.healthy(['catalog-worker'])
+  }
   startApplication() {
     this.migrationCompleted()
     this.start('minio'); this.healthy(infrastructureServices)
     if (!this.schedulerRepair) this.initializeMinioApplicationIdentity()
+    this.startCatalog()
     this.create('php'); this.start('php'); this.healthy([...infrastructureServices, 'php'])
     this.driver.backup.run(['exec', this.guard().php.Id, 'php', 'artisan', 'migrate:status', '--no-ansi'], { discardOutput: true })
     this.dependencies()
@@ -266,11 +417,16 @@ export class ReleaseRuntime {
   }
   health() {
     this.migrationCompleted()
-    this.healthy([...infrastructureServices, ...applicationServices])
+    this.healthy([...infrastructureServices, ...applicationServices, ...(this.guard()['catalog-worker'] ? ['catalog-worker'] : []), ...(this.plan.search || this.plan.source?.elasticsearch ? [search] : [])])
     this.dependencies()
-    const nginx = this.guard().nginx
-    const body = this.driver.backup.run(['exec', nginx.Id, 'wget', '-q', '-O', '-', '--header=Accept: application/json', 'http://127.0.0.1/api/products'])
-    ensure(Array.isArray(JSON.parse(body).data), 'RELEASE_API_UNHEALTHY')
+    const services = this.guard()
+    // An empty query only exercises SQL. A nonempty query also checks the
+    // active alias and reader permissions, even when the catalog is empty.
+    for (const query of services['catalog-worker'] ? ['', '?q=pizza'] : ['']) {
+      const body = this.driver.backup.run(['exec', services.nginx.Id, 'wget', '-q', '-O', '-',
+        '--header=Accept: application/json', 'http://127.0.0.1/api/products' + query], { timeout: 30000 })
+      ensure(Array.isArray(JSON.parse(body).data), 'RELEASE_API_UNHEALTHY')
+    }
     this.guard()
   }
 }

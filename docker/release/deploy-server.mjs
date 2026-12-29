@@ -49,7 +49,9 @@ export function runCoordinator(api, directory, manifest, bundle, runtime, backup
   // Resume only this candidate. Existing phase/evidence/health checks remain authoritative.
   api.checkCandidate(state, manifest)
   if (!state.operation || ['prepared', 'images_ready', 'quiescing', 'quiesced', 'backup_ready'].includes(state.operation.phase)) {
-    api.backupRelease(directory, manifest, bundle, runtime, backupRoot, driver)
+    const launching = state.operation?.phase === 'backup_ready' &&
+      fs.existsSync(join(directory, 'launch-' + api.identity(manifest) + '-' + state.revision, 'plan.json'))
+    if (!launching) api.backupRelease(directory, manifest, bundle, runtime, backupRoot, driver)
   }
   return api.continueRelease(directory, manifest, bundle, runtime, backupRoot, driver)
 }

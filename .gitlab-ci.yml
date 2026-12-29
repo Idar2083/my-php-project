@@ -156,6 +156,17 @@ tests:
       JWT_SECRET=$(php -r 'echo bin2hex(random_bytes(32));')
       export APP_KEY JWT_SECRET
     - php "$CI_PROJECT_DIR/docker/ci/wait-services.php"
+    - |
+      # Prepare the disposable PostgreSQL service with the same SQL as the release provisioner.
+      set +x
+      export PGHOST="$DB_HOST" PGPORT="$DB_PORT" PGDATABASE="$DB_DATABASE" PGUSER="$POSTGRES_USER" PGPASSWORD="$POSTGRES_PASSWORD"
+      sql="$CI_PROJECT_DIR/docker/release/postgresql"
+      body=$(cat database/postgresql/catalog-change-body.sql)
+      for role in runtime migrator catalog_worker; do
+        password=$(php -r 'echo bin2hex(random_bytes(32));')
+        printf '%s\n%s\n' "$password" "$password"
+      done | psql -Xqw -1 -v ON_ERROR_STOP=1 -v mode=prepare -v prepare=true -v catalog_body="$body" \
+        -f "$sql/prepare.sql" -f database/postgresql/table-access.sql -f "$sql/verify.sql" >/dev/null
     - php artisan migrate --force
     - php artisan reports:rabbitmq:setup
     - composer openapi
@@ -225,6 +236,7 @@ release-checks:
     - |
       node --test --test-concurrency=1 \
         docker/release/runtime.test.mjs \
+        docker/release/postgres-credentials.test.mjs \
         docker/release/release-readiness.test.mjs \
         docker/release/release.test.mjs \
         docker/release/release-test-diagnostics.test.mjs \
@@ -277,6 +289,7 @@ production-config:
       MINIO_ROOT_PASSWORD=ci-only
       MINIO_APP_USER=pizza-app-ci
       MINIO_APP_PASSWORD=ci-only-app
+      ELASTICSEARCH_PASSWORD=ci-only-search
       MINIO_BUCKET=reports
       MINIO_PORT=9000
       MINIO_CONSOLE_PORT=9001

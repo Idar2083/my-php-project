@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "source": { "mode": "legacy" },
+  "target": {
+    "mode": "prepared",
+    "runtime_password": "<runtime-password>",
+    "migrator_password": "<migrator-password>",
+    "catalog_worker_password": "<catalog-worker-password>"
+  }
+}

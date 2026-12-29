@@ -7,6 +7,7 @@ let wrapper
 
 afterEach(() => {
   wrapper?.unmount()
+  history.replaceState(null, '', '/')
   vi.useRealTimers()
 })
 
@@ -64,9 +65,11 @@ describe('catalog page', () => {
     vi.stubEnv('VITE_API_BASE_URL', '/api')
     wrapper = mount(App)
     await flushPromises()
-    expect(fetch.mock.calls[1][0]).toBe('/api/products?page=2')
+    expect(fetch).toHaveBeenCalledTimes(1)
     expect(wrapper.get('.pagination').text()).toContain('Страница 1 из 2')
     await wrapper.get('.pagination button:last-child').trigger('click')
+    await flushPromises()
+    expect(fetch.mock.calls[1][0]).toBe('/api/products?page=2')
     expect(wrapper.get('article').text()).toContain('Напиток')
   })
 
@@ -90,21 +93,19 @@ describe('catalog page', () => {
     expect(signal.aborted).toBe(true)
   })
 
-  it('rejects a catalog that changes while loading and allows an explicit retry', async () => {
-    const fetch = vi.fn()
-      .mockResolvedValueOnce(jsonResponse(productPage([product], { last_page: 2, total: 31 })))
-      .mockResolvedValueOnce(jsonResponse(productPage([], { current_page: 2, total: 30 })))
-      .mockResolvedValueOnce(jsonResponse(productPage([product])))
+  it('restores search and page on reload, then resets the page for a new query', async () => {
+    history.replaceState(null, '', '/?view=catalog&q=pizza&page=2')
+    const fetch = vi.fn().mockResolvedValueOnce(jsonResponse(productPage([product], { current_page: 2, last_page: 2, total: 31 })))
+      .mockResolvedValueOnce(jsonResponse(productPage([])))
     vi.stubGlobal('fetch', fetch)
     wrapper = mount(App)
     await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('Не удалось загрузить товары')
-    expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/api/products?page=1', '/api/products?page=2'])
-    await wrapper.get('[role="alert"] button').trigger('click')
+    expect(fetch.mock.calls[0][0]).toBe('/api/products?page=2&q=pizza')
+    await wrapper.get('input[type=search]').setValue('pepper')
     await flushPromises()
-    expect(wrapper.get('article').text()).toContain(product.name)
-    expect(fetch.mock.calls.at(-1)[0]).toBe('/api/products?page=1')
-    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(fetch.mock.calls[1][0]).toBe('/api/products?page=1&q=pepper')
+    expect(wrapper.text()).toContain('По вашему запросу товаров не найдено')
+    expect(location.search).not.toContain('page=2')
   })
 
   it('shows empty without extra requests when the entire catalog disappears', async () => {
@@ -116,28 +117,19 @@ describe('catalog page', () => {
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 
-  it('stops loading when pagination metadata changes between pages', async () => {
-    const fetch = vi.fn()
-      .mockResolvedValueOnce(jsonResponse(productPage([product], { last_page: 3, total: 61 })))
-      .mockResolvedValueOnce(jsonResponse(productPage([product], { current_page: 2, last_page: 2, total: 31 })))
+  it('allows editing a query after a search outage', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(jsonResponse(productPage()))
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce(jsonResponse(productPage()))
     vi.stubGlobal('fetch', fetch)
     wrapper = mount(App)
     await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('Повторить загрузку')
-    expect(wrapper.text()).not.toContain('Товаров пока нет')
-    expect(fetch).toHaveBeenCalledTimes(2)
-  })
-
-  it('does not present an incomplete multi-page response as the complete catalog', async () => {
-    const fetch = vi.fn()
-      .mockResolvedValueOnce(jsonResponse(productPage([product], { per_page: 1, last_page: 2, total: 2 })))
-      .mockResolvedValueOnce(jsonResponse(productPage([], { current_page: 2, per_page: 1, last_page: 2, total: 2 })))
-    vi.stubGlobal('fetch', fetch)
-    wrapper = mount(App)
+    await wrapper.get('input[type=search]').setValue('pizza')
     await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('Не удалось загрузить товары')
-    expect(wrapper.findAll('article')).toHaveLength(0)
-    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[role=alert]').text()).toContain('Поиск временно недоступен')
+    await wrapper.get('input[type=search]').setValue('')
+    await flushPromises()
+    expect(wrapper.get('article').text()).toContain(product.name)
   })
 
   it.each([
@@ -161,7 +153,7 @@ describe('catalog page', () => {
     vi.stubGlobal('fetch', fetch)
     wrapper = mount(App)
     await flushPromises()
-    await flushPromises()
+    await wrapper.get('.pagination button:last-child').trigger('click')
     const signal = fetch.mock.calls[1][1].signal
     wrapper.unmount()
     wrapper = null
@@ -179,14 +171,16 @@ describe('catalog page', () => {
     const fetch = vi.fn()
       .mockResolvedValueOnce(jsonResponse(productPage([product], { last_page: 2, total: 31 })))
       .mockImplementationOnce(failure)
-      .mockResolvedValueOnce(jsonResponse(productPage([product])))
+      .mockResolvedValueOnce(jsonResponse(productPage([product], { current_page: 2, last_page: 2, total: 31 })))
     vi.stubGlobal('fetch', fetch)
     wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('.pagination button:last-child').trigger('click')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('Повторить загрузку')
     await wrapper.get('button').trigger('click')
     await flushPromises()
-    expect(fetch.mock.calls.at(-1)[0]).toBe('/api/products?page=1')
+    expect(fetch.mock.calls.at(-1)[0]).toBe('/api/products?page=2')
     expect(wrapper.get('article').text()).toContain(product.name)
     expect(fetch).toHaveBeenCalledTimes(3)
   })

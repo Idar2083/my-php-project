@@ -17,9 +17,12 @@ class ProductService
     /**
      * @return LengthAwarePaginator<int, Product>
      */
-    public function paginate(int $page, int $perPage = 30): LengthAwarePaginator
+    public function paginate(int $page, int $perPage = 30, string $category = '', string $sort = 'default'): LengthAwarePaginator
     {
         $cacheKey = $this->buildCacheKey($page);
+        if ($category !== '' || $sort !== 'default' || $perPage !== 30) {
+            $cacheKey .= sprintf('.%s.%s.%d', $category, $sort, $perPage);
+        }
 
         /** @var array{
          *      items: array<int, array<string, mixed>>,
@@ -33,8 +36,15 @@ class ProductService
             now()->addSeconds(
                 (int) config('cache.products_ttl'),
             ),
-            static function () use ($page, $perPage): array {
-                $paginator = Product::query()
+            static function () use ($page, $perPage, $category, $sort): array {
+                $query = Product::query();
+                if ($category !== '') {
+                    $query->whereRaw('LOWER(TRIM(category)) = ?', [$category]);
+                }
+                if ($sort !== 'default') {
+                    $query->orderBy('price', $sort === 'price-desc' ? 'desc' : 'asc');
+                }
+                $paginator = $query
                     ->orderBy('id')
                     ->paginate(
                         perPage: $perPage,
@@ -53,7 +63,7 @@ class ProductService
             },
         );
 
-        return new \Illuminate\Pagination\LengthAwarePaginator(
+        return new CatalogPaginator(
             items: Product::hydrate($cached['items']),
             total: $cached['total'],
             perPage: $cached['per_page'],

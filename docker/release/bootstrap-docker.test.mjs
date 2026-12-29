@@ -26,9 +26,17 @@ test('real empty PostgreSQL bootstrap, Redis isolation lock, backup, readiness a
   for (const path of [stateDirectory, backupRoot, bundle]) fs.mkdirSync(path, { mode: 0o700 })
   const runtime = join(directory, 'runtime.env')
   const secret = randomBytes(32).toString('hex')
+  const target = { mode: 'split', runtime_password: randomBytes(32).toString('hex'),
+    migrator_password: randomBytes(32).toString('hex'), catalog_worker_password: randomBytes(32).toString('hex') }
+  for (const pipeline_id of ['1', '2', '3']) {
+    const source = pipeline_id === '1' ? { mode: 'prepared' } : { mode: 'split', runtime_password: target.runtime_password }
+    fs.writeFileSync(runtime + '.' + identity({ ...manifest, pipeline_id }) + '.postgres.json',
+      JSON.stringify({ version: 1, source, target }), { mode: 0o600 })
+  }
   const values = { APP_URL: 'https://pizza.example.test', APP_KEY: 'base64:' + randomBytes(32).toString('base64'), JWT_SECRET: secret,
-    DB_CONNECTION: 'pgsql', DB_HOST: 'postgres', DB_PORT: '5432', DB_DATABASE: 'bootstrap_test', DB_USERNAME: 'bootstrap_test', DB_PASSWORD: secret,
-    POSTGRES_DB: 'bootstrap_test', POSTGRES_USER: 'bootstrap_test', POSTGRES_PASSWORD: secret, REDIS_PASSWORD: secret,
+    DB_CONNECTION: 'pgsql', DB_HOST: 'postgres', DB_PORT: '5432', DB_DATABASE: 'bootstrap_test', DB_USERNAME: 'pizza_runtime', DB_PASSWORD: target.runtime_password,
+    POSTGRES_DB: 'bootstrap_test', POSTGRES_USER: 'bootstrap_test', POSTGRES_PASSWORD: randomBytes(32).toString('hex'), REDIS_PASSWORD: secret,
+    ELASTICSEARCH_PASSWORD: randomBytes(32).toString('hex'),
     RABBITMQ_USER: 'bootstrap_test', RABBITMQ_PASSWORD: secret, MINIO_ROOT_USER: 'bootstrap_test', MINIO_ROOT_PASSWORD: secret,
     MINIO_APP_USER: 'app-bootstrap-test', MINIO_APP_PASSWORD: secret,
     MINIO_BUCKET: 'reports', NGINX_PORT: '80', PRODUCTS_CACHE_TTL: '3600', POSTGRES_PORT: '5432', REDIS_PORT: '6379',
@@ -42,7 +50,9 @@ test('real empty PostgreSQL bootstrap, Redis isolation lock, backup, readiness a
   const bootstrap = new URL('./bootstrap.mjs', import.meta.url).href
   const script = `import {DockerCoordinator} from ${JSON.stringify(coordinator)};
     import {bootstrapRelease} from ${JSON.stringify(bootstrap)};
-    class LocalCoordinator extends DockerCoordinator {images(manifest){super.images(manifest,false)}}
+    class LocalCoordinator extends DockerCoordinator {
+      images(manifest){super.images(manifest,false)}
+    }
     const driver=new LocalCoordinator({schema_version:1,project:${JSON.stringify(project)},postgres_container:'0'.repeat(64),minio_container:'0'.repeat(64),utility_image:'sha256:'+'0'.repeat(64),reserve_bytes:67108864});
     try {bootstrapRelease(${JSON.stringify(stateDirectory)},${JSON.stringify(manifest)},${JSON.stringify(bundle)},${JSON.stringify(runtime)},${JSON.stringify(backupRoot)},driver)}
     catch(error){console.error(error.message);process.exitCode=1}
@@ -63,6 +73,7 @@ test('real empty PostgreSQL bootstrap, Redis isolation lock, backup, readiness a
     docker.config = settings
     assert.equal(docker.pg('exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT count(*)>0 FROM migrations"'), 't')
     const migration = JSON.parse(fs.readFileSync(join(stateDirectory, fs.readdirSync(stateDirectory).find(name => name.startsWith('launch-')), 'compose.json'))).services['release-migration']
+    assert.equal(migration.environment.DB_USERNAME, 'pizza_migrator')
     assert.equal(migration.environment.CACHE_STORE, 'redis')
     assert.ok(migration.command.includes('--isolated=75'))
     const php = docker.run(['ps', '-q', '--filter', `label=com.docker.compose.project=${project}`, '--filter', 'label=com.docker.compose.service=php'])

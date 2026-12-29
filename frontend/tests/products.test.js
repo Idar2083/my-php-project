@@ -43,6 +43,11 @@ describe('catalog API', () => {
     expect(parseProductPage(productPage([{ ...response, weight: null }])).products[0].weight).toBeNull()
   })
 
+  it('accepts an exact total above the accessible page window', () => {
+    const page = productPage([product], { current_page: 333, last_page: 333, total: 10500 })
+    expect(parseProductPage(page).meta.total).toBe(10500)
+  })
+
   it('accepts empty data and nullable descriptions', () => {
     expect(parseProductPage(productPage([])).products).toEqual([])
     expect(parseProductPage(productPage([{ ...product, description: null }])).products[0].description).toBeNull()

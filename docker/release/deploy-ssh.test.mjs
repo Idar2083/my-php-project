@@ -93,6 +93,10 @@ test('RUNBOOK archive includes every installed deploy tool and resolves runtime 
 test('bundle binds version tag, SHA, pipeline, registry and exact committed file allowlist', () => {
   const value = bundle(), bytes = JSON.stringify(value)
   assert.deepEqual(parseBundle(bytes, value.release, hash(bytes)), value)
+  for (const file of ['docker/release/postgresql-provision.mjs', 'docker/release/postgresql/prepare.sql',
+    'docker/release/postgresql/verify.sql', 'app/database/postgresql/table-access.sql', 'app/database/postgresql/catalog-change-body.sql']) {
+    assert.equal(value.files[file].content, fs.readFileSync(join(root, file), 'utf8'))
+  }
   assert.equal(bundleFiles.includes('.env'), false)
   assert.equal(bundleFiles.some(path => /testing|runtime\.env|\.test\.|support/.test(path)), false)
   for (const patch of [{ CI_COMMIT_REF_PROTECTED: 'false' }, { CI_COMMIT_TAG: 'v1.0.0-rc1' }, { CI_COMMIT_SHA: 'd'.repeat(40) },
@@ -123,9 +127,11 @@ test('reviewed extended bundle loads real modules and preserves the diagnostic a
   ]) assert.equal(hash(fs.readFileSync(join(extendedTools, file))), digest, file)
 
   const readCandidate = file => fs.readFileSync(join(extendedBundle, file), 'utf8')
-  const legacy = buildBundle(env, manifest, readCandidate)
-  const value = structuredClone(legacy)
   const extension = 'docker/release/image-diagnostics.mjs'
+  const historicalTools = await import(pathToFileURL(join(extendedTools, 'deploy-bundle.mjs')).href)
+  const legacy = historicalTools.buildBundle(env, manifest, readCandidate)
+  delete legacy.files[extension]
+  const value = structuredClone(legacy)
   const content = fs.readFileSync(join(extendedTools, 'image-diagnostics.mjs'), 'utf8')
   value.files[extension] = { content, sha256: hash(content) }
   const bytes = JSON.stringify(value)

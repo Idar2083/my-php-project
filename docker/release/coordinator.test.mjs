@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { create } from './manifest.mjs'
+import { configurationHash } from './coordinator.mjs'
 import { advance, begin, initialState } from './state.mjs'
 import { DockerCoordinator, writerOrder } from './coordinator-docker.mjs'
 
@@ -32,6 +33,11 @@ function fixture(run) {
 function read(directory, file = 'fixture.json') { return JSON.parse(fs.readFileSync(join(directory, file), 'utf8')) }
 function change(directory, values) { fs.writeFileSync(join(directory, 'fixture.json'), JSON.stringify({ ...read(directory), ...values })) }
 function stateBytes(directory) { return fs.readFileSync(join(directory, 'state.json'), 'utf8') }
+function preparedFixtureState(directory) {
+  const hash = configurationHash({ runtime_secret: 'controlled-secret-canary', version: 1 },
+    { project: baseline.project, reserve_bytes: 67108864 }, join(directory, 'backup'))
+  return begin(baseline, manifest, hash)
+}
 function execute(directory, code = '') {
   return spawnSync('sh', ['-ec', 'exec 9<"$TEST_DIRECTORY"; flock -n -x 9; exec node --input-type=module -e "$TEST_CODE"'], {
     encoding: 'utf8', env: { PATH: process.env.PATH, TEST_DIRECTORY: directory, TEST_CODE: `
@@ -106,12 +112,12 @@ for (const failure of ['bad_exit', 'oom']) {
   test(`${failure} blocks subsequent writers and remains blocked on retry`, () => fixture(directory => {
     change(directory, { [failure]: 'report-scheduler' })
     assert.equal(execute(directory).status, 1)
-    assert.deepEqual(read(directory).stops, ['nginx', 'report-scheduler'])
+    assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker', 'report-scheduler'])
     assert.equal(read(directory, 'state.json').operation.phase, 'quiescing')
     const before = stateBytes(directory)
     assert.equal(execute(directory).status, 1)
     assert.equal(stateBytes(directory), before)
-    assert.deepEqual(read(directory).stops, ['nginx', 'report-scheduler'])
+    assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker', 'report-scheduler'])
   }))
 }
 
@@ -136,7 +142,7 @@ for (const failure of ['started_at', 'id', 'image', 'configuration', 'missing-pl
     change(directory, { fail: 'stop:report-scheduler' })
     assert.equal(execute(directory).status, 1)
     const data = read(directory)
-    if (['started_at', 'id', 'image'].includes(failure)) data.writers[1][failure] += 'changed'
+    if (['started_at', 'id', 'image'].includes(failure)) data.writers.find(writer => writer.service === 'report-scheduler')[failure] += 'changed'
     if (failure === 'configuration') data.configuration = 2
     change(directory, { ...data, fail: null })
     const plan = fs.readdirSync(directory).find(name => name.startsWith('quiesce-'))
@@ -148,7 +154,7 @@ for (const failure of ['started_at', 'id', 'image', 'configuration', 'missing-pl
     const before = stateBytes(directory)
     assert.equal(execute(directory).status, 1)
     assert.equal(stateBytes(directory), before)
-    assert.deepEqual(read(directory).stops, ['nginx'])
+    assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker'])
   }))
 }
 
@@ -183,7 +189,7 @@ test('failed images_ready persistence reports its stage and retains prepared', (
   assert.equal(result.status, 1)
   assert.match(result.stderr, /stage=images-ready-persist reason=state-write$/)
   assert.doesNotMatch(result.stderr, /PRIVATE_CANARY|exit_code=/)
-  assert.deepEqual(read(directory, 'state.json'), begin(baseline, manifest))
+  assert.deepEqual(read(directory, 'state.json'), preparedFixtureState(directory))
   assert.deepEqual(read(directory).stops, [])
 }))
 
@@ -232,7 +238,7 @@ esac
     `)
     assert.equal(result.status, 1)
     assert.equal(result.stderr, `Production release failed [image-acquisition] stage=${stage}${exitCode === null ? '' : ' exit_code=' + exitCode} reason=${reason}`)
-    assert.deepEqual(read(directory, 'state.json'), begin(baseline, manifest))
+    assert.deepEqual(read(directory, 'state.json'), preparedFixtureState(directory))
     assert.deepEqual(read(directory).stops, [])
     assert.deepEqual(read(directory).calls, ['check', 'snapshot'])
   }))
@@ -361,7 +367,7 @@ test('SIGKILL after a successful stop resumes from the durable plan without stop
   const result = execute(directory, `const stop=driver.stop.bind(driver);driver.stop=(writer,...args)=>{stop(writer,...args);if(writer.service==='report-scheduler')process.kill(process.pid,'SIGKILL')};`)
   assert.notEqual(result.status, 0)
   assert.equal(read(directory, 'state.json').operation.phase, 'quiescing')
-  assert.deepEqual(read(directory).stops, ['nginx', 'report-scheduler'])
+  assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker', 'report-scheduler'])
   assert.equal(execute(directory).status, 0)
   assert.deepEqual(read(directory).stops, writerOrder)
 }))
@@ -383,7 +389,7 @@ test('changed backup settings on retry fail before additional stops', () => fixt
   assert.equal(execute(directory).status, 1)
   change(directory, { fail: null })
   assert.equal(execute(directory, 'driver.backup.config.reserve_bytes+=1;').status, 1)
-  assert.deepEqual(read(directory).stops, ['nginx'])
+  assert.deepEqual(read(directory).stops, ['nginx', 'catalog-worker'])
 }))
 
 test('invalid manifest references are rejected by Docker adapter before any pull', () => {
@@ -405,8 +411,10 @@ test('source release drift and duplicate optional writers fail inventory before 
 test('Docker configuration checks use the local daemon environment and suppress child errors', () => fixture(directory => {
   const { driver } = adapterFixture()
   const config = { name: baseline.project, services: Object.fromEntries(['php', 'report-worker', 'outbox-worker', 'report-scheduler', 'nginx'].map(service => [service, {
-    image: manifest.images[service === 'nginx' ? 'nginx' : 'php'], environment: { APP_ENV: 'production', APP_DEBUG: 'false' },
+    image: manifest.images[service === 'nginx' ? 'nginx' : 'php'], environment: service === 'nginx' ? {} : { APP_ENV: 'production', APP_DEBUG: 'false', DB_CONNECTION: 'pgsql',
+        DB_HOST: 'postgres', DB_PORT: '5432', DB_DATABASE: 'pizza', DB_USERNAME: 'pizza', DB_PASSWORD: 'fixture' },
   }])) }
+  config.services.postgres = { environment: { POSTGRES_DB: 'pizza', POSTGRES_USER: 'pizza', POSTGRES_PASSWORD: 'fixture' } }
   const callsFile = join(directory, 'docker-calls.json')
   const shimPath = join(directory, 'docker-shim.cjs')
   fs.writeFileSync(shimPath, `const fs=require('node:fs');
@@ -450,3 +458,30 @@ test('stop command failure after the container actually exited is safe to repeat
   driver.stop(writer, 'pizza-backup-test')
   assert.deepEqual(calls.filter(args => args[0] === 'stop'), [['stop', writer.id]])
 })
+
+test('prepared retry rejects configuration drift before a second pull or writer stop', () => fixture(directory => {
+  change(directory, { fail: 'pull:php' })
+  assert.equal(execute(directory).status, 1)
+  const before = stateBytes(directory)
+  assert.equal(read(directory, 'state.json').operation.phase, 'prepared')
+  change(directory, { configuration: 2, calls: [], fail: null })
+  assert.equal(execute(directory).status, 1)
+  assert.equal(stateBytes(directory), before)
+  assert.deepEqual(read(directory).calls, ['check'])
+  change(directory, { configuration: 1 })
+  assert.equal(execute(directory).status, 0)
+}))
+
+test('historical prepared state resumes its implicit legacy configuration and rejects introducing a companion', () => fixture(directory => {
+  fs.writeFileSync(join(directory, 'state.json'), JSON.stringify(begin(baseline, manifest)))
+  const before = stateBytes(directory)
+  const code = `const render=driver.check.bind(driver);driver.check=()=>({...render(),postgresCredentials:{
+    version:1,source:{mode:'legacy'},target:{mode:'prepared',runtime_password:'fixture-r',migrator_password:'fixture-m',catalog_worker_password:'fixture-c'}
+  }});`
+  assert.equal(execute(directory, code).status, 1)
+  assert.deepEqual(stateBytes(directory), before)
+  assert.deepEqual(read(directory).calls, ['check'])
+  const retry = execute(directory)
+  assert.equal(retry.status, 0, retry.stderr)
+  assert.equal(read(directory, 'state.json').operation.phase, 'quiesced')
+}))

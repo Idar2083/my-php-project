@@ -30,6 +30,7 @@ export function createRuntime(directory, port = '8080', publicUrl) {
     DB_CONNECTION: 'pgsql', DB_HOST: 'postgres', DB_PORT: '5432',
     DB_DATABASE: 'pizza', DB_USERNAME: 'pizza', DB_PASSWORD: databasePassword,
     POSTGRES_DB: 'pizza', POSTGRES_USER: 'pizza', POSTGRES_PASSWORD: databasePassword,
+    ELASTICSEARCH_PASSWORD: secret(),
     REDIS_PASSWORD: secret(), PRODUCTS_CACHE_TTL: '3600',
     RABBITMQ_USER: 'pizza', RABBITMQ_PASSWORD: secret(),
     MINIO_ROOT_USER: 'pizza', MINIO_ROOT_PASSWORD: secret(),

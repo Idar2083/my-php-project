@@ -1,3 +1,4 @@
+import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import App from '../src/App.vue'
@@ -10,6 +11,7 @@ let wrapper
 beforeEach(() => vi.stubGlobal('indexedDB', new IDBFactory()))
 afterEach(() => {
   wrapper?.unmount()
+  history.replaceState(null, '', '/')
   localStorage.clear()
   sessionStorage.clear()
 })
@@ -69,6 +71,12 @@ describe('storefront navigation', () => {
     const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад', price: 7 }
     const fetch = vi.fn(async url => {
       if (url.endsWith('/me')) return reply({}, 401)
+      const params = new URL(url, location.origin).searchParams
+      if (params.get('q') === 'лимонад' || params.get('category') === 'drink') return reply(productPage([drink]))
+      if (params.get('sort') === 'price-asc') {
+        const page = Number(params.get('page'))
+        return reply(productPage([page === 1 ? drink : product], { current_page: page, per_page: 1, last_page: 2, total: 2 }))
+      }
       if (url.endsWith('page=1')) return reply(productPage([product], { per_page: 1, last_page: 2, total: 2 }))
       if (url.endsWith('page=2')) return reply(productPage([drink], { current_page: 2, per_page: 1, last_page: 2, total: 2 }))
       throw new Error(`Unexpected request ${url}`)
@@ -80,20 +88,24 @@ describe('storefront navigation', () => {
     await flushPromises()
     expect(wrapper.get('.count').text()).toContain('2 товаров')
     await wrapper.get('[name="product-search"]').setValue('лимонад')
+    await flushPromises()
     expect(wrapper.findAll('.product-body h2').map(node => node.text())).toEqual([drink.name])
     await wrapper.get('[name="product-search"]').setValue('')
     await wrapper.get('[name="product-sort"]').setValue('price-asc')
+    await flushPromises()
     expect(wrapper.findAll('.product-body h2').map(node => node.text())).toEqual([drink.name])
     await click('Далее')
+    await flushPromises()
     expect(wrapper.findAll('.product-body h2').map(node => node.text())).toEqual([product.name])
     expect(fetch.mock.calls.filter(([url]) => url.includes('/products')).map(([url]) => url))
-      .toEqual(['/api/products?page=1', '/api/products?page=2'])
+      .toContain('/api/products?page=2&sort=price-asc')
   })
 
   it('filters categories across catalog pages and keeps the selection on navigation', async () => {
     const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад' }
     const fetch = vi.fn(async url => {
       if (url.endsWith('/me')) return reply({}, 401)
+      if (url.includes('category=drink')) return reply(productPage([drink]))
       if (url.endsWith('page=1')) return reply(productPage([product], { per_page: 1, last_page: 2, total: 2 }))
       if (url.endsWith('page=2')) return reply(productPage([drink], { current_page: 2, per_page: 1, last_page: 2, total: 2 }))
       throw new Error(`Unexpected request ${url}`)
@@ -115,7 +127,7 @@ describe('storefront navigation', () => {
     await click('Каталог')
     expect(wrapper.get('#store-menu article h2').text()).toBe(drink.name)
     expect(fetch.mock.calls.filter(([url]) => url.includes('/products')).map(([url]) => url))
-      .toEqual(['/api/products?page=1', '/api/products?page=2'])
+      .toEqual(['/api/products?page=1&category=drink'])
   })
 
   it('does not present category art as an individual product photo in the catalog and cart', async () => {
@@ -151,7 +163,8 @@ describe('storefront navigation', () => {
     const drink = { ...product, id: 8, category: 'drink', name: 'Лимонад', weight_g: null, volume_ml: 330 }
     vi.stubGlobal('fetch', vi.fn(async url => {
       if (url.endsWith('/me')) return reply({}, 401)
-      return reply(productPage([pizza, drink]))
+      const category = new URL(url, location.origin).searchParams.get('category')
+      return reply(productPage(category === 'drink' ? [drink] : [pizza, drink]))
     }))
     wrapper = mount(App)
     await flushPromises()
@@ -160,7 +173,7 @@ describe('storefront navigation', () => {
     const cards = wrapper.findAll('#store-menu .product-body')
     expect(cards[0].text()).toContain('Масса: 550 г')
     await wrapper.get('[aria-label="Категории"] button:nth-of-type(3)').trigger('click')
-    expect(wrapper.get('#store-menu .product-body').text()).toContain('Объём: 330 мл')
+    await vi.waitFor(() => expect(wrapper.get('#store-menu .product-body').text()).toContain('Объём: 330 мл'))
     expect(wrapper.get('#store-menu .product-body').text()).not.toContain('Масса:')
   })
 
@@ -171,15 +184,16 @@ describe('storefront navigation', () => {
     Object.defineProperty(document, 'scrollingElement', { configurable: true, value: scrolling })
     try {
       wrapper = mount(App, { attachTo: document.body })
-      await flushPromises()
-      await click('Каталог')
+      await wrapper.get('.shop-nav button:nth-of-type(2)').trigger('click')
       vi.stubGlobal('scrollY', 640)
-      await click('Корзина')
-      await click('Перейти в каталог')
+      await wrapper.get('.cart-link').trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === 'Перейти в каталог').trigger('click')
+      await nextTick()
       expect(scrolling.scrollTop).toBe(640)
 
-      await click('Главная')
+      await wrapper.get('.shop-nav button').trigger('click')
       await wrapper.get('.hero-cta').trigger('click')
+      await nextTick()
       expect(scrolling.scrollTop).toBe(0)
       expect(document.activeElement).toBe(wrapper.get('#store-menu h1').element)
     } finally {

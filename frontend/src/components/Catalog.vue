@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { limitMessage, remainingQuantity } from '../cartLimits.js'
 import { fetchProducts } from '../api/products.js'
 import { formatAmount } from '../presentation.js'
@@ -16,35 +16,15 @@ const filters = { all: 'Всё меню', pizza: 'Пицца', drink: 'Напи�
 const status = ref('loading')
 const products = ref([])
 const meta = ref(null)
-const requestedPage = ref(1)
-const searchQuery = ref('')
-const sortOrder = ref('default')
-const allPagesLoaded = ref(false)
+const initial = new URLSearchParams(location.search)
+const initialPage = Number(initial.get('page'))
+const requestedPage = ref(Number.isInteger(initialPage) && initialPage >= 1 && initialPage <= 333 ? initialPage : 1)
+const searchQuery = ref(initial.get('q') || '')
+const sortOrder = ref(['price-asc', 'price-desc'].includes(initial.get('sort')) ? initial.get('sort') : 'default')
+const message = ref('')
+const pageCount = computed(() => Math.min(333, meta.value?.last_page || 1))
 let controller
 let timer
-
-const filteredProducts = computed(() => {
-  const query = searchQuery.value.trim().toLocaleLowerCase('ru')
-  const matching = products.value.filter(product => {
-    const inCategory = category.value === 'all' || product.category.trim().toLowerCase() === category.value
-    const matchesQuery = !query || `${product.name} ${product.description || ''}`.toLocaleLowerCase('ru').includes(query)
-    return inCategory && matchesQuery
-  })
-  if (sortOrder.value === 'price-asc') return [...matching].sort((a, b) => a.price - b.price || a.id - b.id)
-  if (sortOrder.value === 'price-desc') return [...matching].sort((a, b) => b.price - a.price || a.id - b.id)
-  return matching
-})
-const pageCount = computed(() => Math.max(1, Math.ceil(filteredProducts.value.length / (meta.value?.per_page || 30))))
-const displayed = computed(() => {
-  const perPage = meta.value?.per_page || 30
-  const start = (requestedPage.value - 1) * perPage
-  return filteredProducts.value.slice(start, start + perPage)
-})
-const visibleStatus = computed(() => {
-  if (status.value === 'loading') return 'loading'
-  if (status.value === 'error') return 'error'
-  return filteredProducts.value.length ? 'success' : 'empty'
-})
 
 function available(product) { return remainingQuantity(props.items, product) }
 function selectedQuantity(product) { return Math.max(1, Math.min(quantities[product.id] ?? 1, available(product))) }
@@ -60,52 +40,60 @@ function measurement(product) {
   return product.weight ? `Вес: ${product.weight}` : ''
 }
 
-async function loadAllPages() {
+function syncUrl() {
+  const options = { q: searchQuery.value.trim(), category: category.value, sort: sortOrder.value }
+  const page = requestedPage.value
+  const url = new URL(location.href)
+  url.searchParams.set('view', 'catalog')
+  for (const [key, value] of Object.entries({ ...options, page })) {
+    if (!value || (key === 'sort' && value === 'default') || (key === 'category' && value === 'all') || (key === 'page' && value === 1)) url.searchParams.delete(key)
+    else url.searchParams.set(key, value)
+  }
+  history.replaceState(history.state, '', url)
+}
+
+async function loadPage() {
   controller?.abort()
   clearTimeout(timer)
   const request = new AbortController()
   controller = request
+  const q = searchQuery.value.trim()
+  const page = requestedPage.value
+  const options = { q, category: category.value, sort: sortOrder.value }
+  syncUrl()
+  message.value = ''
+  if (q && ([...q].length < 2 || [...q].length > 100 || q.split(/\s+/u).length > 8)) {
+    message.value = 'Введите от 2 до 100 символов и не более 8 слов.'
+    status.value = 'invalid'
+    return
+  }
   status.value = 'loading'
   timer = setTimeout(() => request.abort(), 30000)
   try {
-    const first = meta.value?.current_page === 1 && products.value.length
-      ? { products: products.value, meta: meta.value }
-      : await fetchProducts(1, request.signal)
-    if (first.meta.current_page !== 1) throw new Error('Некорректная первая страница каталога')
-    const all = [...first.products]
-    for (let page = 2; page <= first.meta.last_page; page++) {
-      if (controller !== request || request.signal.aborted) return
-      const result = await fetchProducts(page, request.signal)
-      if (result.meta.current_page !== page || result.meta.total !== first.meta.total || result.meta.last_page !== first.meta.last_page) {
-        throw new Error('Каталог изменился во время загрузки. Обновите страницу и попробуйте ещё раз.')
-      }
-      all.push(...result.products)
+    const result = await fetchProducts(page, request.signal, options)
+    if (controller !== request) return
+    if (result.meta.current_page !== page) throw new Error('Некорректная страница')
+    if (page > result.meta.last_page) {
+      requestedPage.value = result.meta.last_page
+      return
     }
-    if (controller !== request || request.signal.aborted) return
-    if (all.length !== first.meta.total || new Set(all.map(product => product.id)).size !== all.length) {
-      throw new Error('Не удалось загрузить полный каталог. Обновите страницу и попробуйте ещё раз.')
+    products.value = result.products
+    meta.value = result.meta
+    status.value = products.value.length ? 'success' : 'empty'
+  } catch (error) {
+    if (controller === request) {
+      status.value = 'error'
+      message.value = q && error.status === 503 ? 'Поиск временно недоступен.' : 'Проверьте соединение и попробуйте ещё раз.'
     }
-    products.value = all
-    meta.value = first.meta
-    allPagesLoaded.value = true
-    requestedPage.value = 1
-    status.value = all.length ? 'success' : 'empty'
-  } catch {
-    if (controller === request) status.value = 'error'
   } finally {
     if (controller === request) clearTimeout(timer)
   }
 }
 
-function retryLoad() {
-  return loadAllPages()
-}
-
-watch([category, searchQuery, sortOrder], () => { requestedPage.value = 1 })
-watch(filteredProducts, () => {
-  if (requestedPage.value > pageCount.value) requestedPage.value = pageCount.value
-})
-onMounted(() => { void loadAllPages() })
+watch([category, searchQuery, sortOrder], () => { requestedPage.value = 1 }, { flush: 'sync' })
+watch([category, searchQuery, sortOrder, requestedPage], loadPage)
+onMounted(loadPage)
+onActivated(syncUrl)
 onUnmounted(() => {
   controller?.abort()
   controller = null
@@ -114,25 +102,26 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section id="store-menu" class="menu-section" :aria-busy="visibleStatus === 'loading'">
+  <section id="store-menu" class="menu-section" :aria-busy="status === 'loading'">
     <header class="section-heading catalog-heading"><div><p class="eyebrow">Pizza &amp; Drinks</p><h1 tabindex="-1">Каталог</h1></div>
-      <p v-if="meta" class="count">{{ meta.total }} товаров в меню</p></header>
+      <p v-if="meta && ['success', 'empty'].includes(status)" class="count">{{ meta.total }} товаров в меню</p></header>
 
-    <section v-if="visibleStatus === 'loading' && !products.length" class="state" role="status">
+    <section v-if="status === 'loading' && !products.length" class="state" role="status">
       <span class="spinner" aria-hidden="true"></span><h2>Загружаем товары…</h2>
     </section>
-    <p v-if="visibleStatus === 'loading' && products.length" role="status">Загружаем меню…</p>
-    <section v-if="visibleStatus === 'error'" class="state" role="alert">
-      <h2>Не удалось загрузить товары</h2><p>Проверьте соединение и попробуйте ещё раз.</p>
-      <button @click="retryLoad">Повторить загрузку</button>
+    <p v-if="status === 'loading' && products.length" role="status">Загружаем меню…</p>
+    <section v-if="status === 'error'" class="state" role="alert">
+      <h2>Не удалось загрузить товары</h2><p>{{ message }}</p>
+      <button @click="loadPage">Повторить загрузку</button>
     </section>
 
-    <div v-if="visibleStatus !== 'loading' && visibleStatus !== 'error'" class="catalog-tools panel">
+    <div class="catalog-tools panel">
       <label class="search-field">Поиск по меню<input v-model="searchQuery" type="search" name="product-search" placeholder="Название или описание"></label>
       <label>Сортировка<select v-model="sortOrder" name="product-sort"><option value="default">По умолчанию</option><option value="price-asc">Сначала дешевле</option><option value="price-desc">Сначала дороже</option></select></label>
     </div>
 
-    <div v-if="status === 'success' && products.length" class="menu-layout">
+    <p v-if="status === 'invalid'" role="status">{{ message }}</p>
+    <div v-if="status === 'success' || status === 'empty'" class="menu-layout">
       <aside class="category-panel">
         <h2>Категории</h2>
         <div class="category-options" role="group" aria-label="Категории">
@@ -141,10 +130,10 @@ onUnmounted(() => {
         </div>
       </aside>
       <section aria-label="Товары" class="menu-results">
-        <p class="count">Найдено: {{ filteredProducts.length }}<template v-if="category !== 'all'"> · {{ categories[category] || category }}</template></p>
-        <p v-if="!filteredProducts.length" class="state" role="status">По вашему запросу товаров не найдено.</p>
+        <p class="count">Найдено: {{ meta.total }}<template v-if="category !== 'all'"> · {{ categories[category] || category }}</template></p>
+        <p v-if="!meta.total && (searchQuery || category !== 'all')" class="state" role="status">По вашему запросу товаров не найдено.</p>
         <ul v-else class="products">
-          <li v-for="product in displayed" :key="product.id" :data-product-id="product.id">
+          <li v-for="product in products" :key="product.id" :data-product-id="product.id">
             <article>
               <ProductPhoto :product="product" />
               <div class="product-body">
@@ -170,7 +159,7 @@ onUnmounted(() => {
             </article>
           </li>
         </ul>
-        <nav v-if="pageCount > 1 && filteredProducts.length" class="pagination" aria-label="Страницы каталога">
+        <nav v-if="pageCount > 1 && meta.total" class="pagination" aria-label="Страницы каталога">
           <button :disabled="requestedPage <= 1" @click="requestedPage--">Назад</button>
           <span>Страница {{ requestedPage }} из {{ pageCount }}</span>
           <button :disabled="requestedPage >= pageCount" @click="requestedPage++">Далее</button>
@@ -178,6 +167,6 @@ onUnmounted(() => {
       </section>
     </div>
 
-    <section v-if="visibleStatus === 'empty'" class="state" role="status"><h2>Товаров пока нет</h2><p>Загляните позже — каталог будет пополняться.</p></section>
+    <section v-if="status === 'empty' && !searchQuery && category === 'all'" class="state" role="status"><h2>Товаров пока нет</h2><p>Загляните позже — каталог будет пополняться.</p></section>
   </section>
 </template>

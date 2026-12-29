@@ -17,8 +17,9 @@ import BrandMascot from './components/BrandMascot.vue'
 import PaymentOrderView from './components/PaymentOrderView.vue'
 import { redirectToPayment } from './paymentNavigation.js'
 import { useGuestCart } from './guestCart.js'
-const view = ref('home')
-const category = ref('all')
+const catalogParams = new URLSearchParams(location.search)
+const view = ref(catalogParams.get('view') === 'catalog' ? 'catalog' : 'home')
+const category = ref(['pizza', 'drink', 'snack', 'dessert'].includes(catalogParams.get('category')) ? catalogParams.get('category') : 'all')
 const user = ref(null)
 const busy = ref(false)
 const error = ref(null)
@@ -164,6 +165,13 @@ onMounted(() => {
 onUnmounted(() => {
   document.removeEventListener('visibilitychange', restoreOnVisibility)
   window.removeEventListener('storage', sessionChanged)
+})
+watch(view, target => {
+  if (target === 'catalog') return
+  const url = new URL(location.href)
+  if (url.searchParams.get('view') !== 'catalog') return
+  for (const key of ['view', 'page', 'q', 'sort', 'category']) url.searchParams.delete(key)
+  history.replaceState(history.state, '', url)
 })
 function openCategory(value) {
   if (locked.value) return

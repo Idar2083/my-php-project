@@ -13,6 +13,7 @@ export class FakeCoordinator {
     const artifacts = new FakeBackup()
     this.backup = {
       source: artifacts.source,
+      roleContract: () => artifacts.roleContract(),
       version: () => { this.hit('version'); return artifacts.version() },
       dump: path => { this.hit('dump'); artifacts.dump(path) },
       toc: () => this.hit('toc'),

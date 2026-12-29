@@ -1,9 +1,12 @@
+import { checkSearchInventory } from './search-infrastructure.mjs'
 import fs from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
-import { ensure } from './backup-format.mjs'
+import { stoppedWriter, ensure } from './backup-format.mjs'
+
+import { fullRestore, readRoleContract, restoreEnvironment, verificationDatabase } from './postgres-backup.mjs'
 
 const helper = fileURLToPath(new URL('./minio-snapshot.php', import.meta.url))
 const serviceCheck = fileURLToPath(new URL('./minio-service-check.php', import.meta.url))
@@ -13,7 +16,9 @@ export class DockerBackup {
     this.env = { PATH: process.env.PATH, HOME: process.env.HOME, DOCKER_HOST: 'unix:///var/run/docker.sock' }
   }
   run(args, { input, output, discardOutput = false, timeout = 300000, environment = {} } = {}) {
-    ensure(Object.keys(environment).every(name => ['MINIO_ROOT_USER', 'MINIO_ROOT_PASSWORD'].includes(name)))
+    ensure(Object.keys(environment).every(name => ['MINIO_ROOT_USER', 'MINIO_ROOT_PASSWORD', 'POSTGRES_PASSWORD', 'PGPASSWORD', 'RECOVERY_DB_NAME',
+      'RECOVERY_DB_USER', 'RECOVERY_DB_PASSWORD', 'RECOVERY_SECURITY_SHA256', 'RECOVERY_MANAGED', 'RECOVERY_PIZZA_RUNTIME',
+      'RECOVERY_PIZZA_MIGRATOR', 'RECOVERY_PIZZA_CATALOG_WORKER'].includes(name)))
     const helperOwner = args[0] === 'run' ? randomUUID() : null
     const helperName = helperOwner ? `pizza-backup-helper-${helperOwner}` : null
     if (helperOwner) args = [args[0], '--name', helperName, '--label', `pizza.backup-helper=${helperOwner}`, ...args.slice(1)]
@@ -57,15 +62,18 @@ export class DockerBackup {
     const ids = this.run(['ps', '-aq', '--filter', `label=com.docker.compose.project=${c.project}`]).split(/\s+/).filter(Boolean)
     ensure(ids.length > 0, 'SOURCE_PROJECT_NOT_FOUND')
     const containers = ids.map(id => this.inspect(id))
-    const allowed = ['postgres', 'redis', 'rabbitmq', 'minio', 'minio-init', 'nginx', 'php', 'report-worker', 'outbox-worker', 'report-scheduler']
+    const allowed = ['catalog-worker', 'postgres', 'redis', 'rabbitmq', 'minio', 'minio-init', 'nginx', 'php', 'report-worker', 'outbox-worker', 'report-scheduler']
+    checkSearchInventory(containers, this.expectedSearch)
+    if (this.expectedSearch) allowed.push('elasticsearch')
     ensure(containers.every(item => allowed.includes(item.Config.Labels['com.docker.compose.service'])), 'UNKNOWN_PROJECT_SERVICE')
     for (const service of ['postgres', 'minio', 'nginx', 'php', 'report-worker', 'outbox-worker', 'report-scheduler']) ensure(containers.filter(item => item.Config.Labels['com.docker.compose.service'] === service).length === 1, 'MISSING_OR_DUPLICATE_SERVICE')
     const pg = containers.find(item => item.Id === c.postgres_container)
     const minio = containers.find(item => item.Id === c.minio_container)
     ensure(pg?.Config.Labels['com.docker.compose.service'] === 'postgres' && pg.State.Running && !pg.State.Restarting, 'INVALID_POSTGRES_SOURCE')
     ensure(minio?.Config.Labels['com.docker.compose.service'] === 'minio', 'INVALID_MINIO_SOURCE')
-    const writers = containers.filter(item => ['minio', 'minio-init', 'nginx', 'php', 'report-worker', 'outbox-worker', 'report-scheduler'].includes(item.Config.Labels['com.docker.compose.service']))
-    if (stopped) ensure(writers.every(item => !item.State.Running && !item.State.Paused && !item.State.Restarting && item.State.ExitCode === 0 && !item.State.OOMKilled), 'WRITERS_NOT_SAFELY_STOPPED')
+    ensure(containers.filter(item => item.Config.Labels['com.docker.compose.service'] === 'catalog-worker').length <= 1, 'DUPLICATE_WRITER')
+    const writers = containers.filter(item => ['catalog-worker', 'minio', 'minio-init', 'nginx', 'php', 'report-worker', 'outbox-worker', 'report-scheduler'].includes(item.Config.Labels['com.docker.compose.service']))
+    if (stopped) ensure(writers.every(item => !item.State.Running && !item.State.Paused && !item.State.Restarting && stoppedWriter(item)), 'WRITERS_NOT_SAFELY_STOPPED')
     const mounts = minio.Mounts.filter(mount => mount.Destination === '/data')
     ensure(mounts.length === 1 && mounts[0].Type === 'volume', 'MINIO_REQUIRES_LOCAL_VOLUME')
     const volume = JSON.parse(this.run(['volume', 'inspect', mounts[0].Name]))[0]
@@ -75,13 +83,17 @@ export class DockerBackup {
       ensure(users.map(id => this.inspect(id)).every(item => !item.State.Running || item.Mounts.every(mount => mount.Name !== volume.Name || !mount.RW)), 'MINIO_VOLUME_HAS_ACTIVE_WRITER')
       ensure(this.pg('exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type=\'client backend\'"') === '0', 'POSTGRES_HAS_ACTIVE_CLIENTS')
     }
-    this.source = { pgImage: pg.Image, minioImage: minio.Image, volume: volume.Name }
+    const modes = new Set(containers.filter(item => ['php','report-worker','outbox-worker','report-scheduler'].includes(item.Config.Labels['com.docker.compose.service']))
+      .map(item => item.Config.Labels['pizza.postgres-credentials'] ?? 'legacy'))
+    ensure(modes.size === 1, 'BACKUP_ROLE_MODE_MISMATCH')
+    this.source = { mode: [...modes][0], pgImage: pg.Image, minioImage: minio.Image, volume: volume.Name }
     return writers.map(item => [item.Id, item.State.StartedAt, item.State.FinishedAt, item.State.Running]).sort()
   }
   pg(command, options) {
     // Credentials stay inside the existing PostgreSQL container, never in argv.
     return this.run(['exec', this.config.postgres_container, 'sh', '-ec', command], options)
   }
+  roleContract() { return readRoleContract(this, this.source.mode) }
   version() { return this.pg('exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SHOW server_version"') }
   estimate() {
     const db = this.pg('exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT pg_database_size(current_database())"')
@@ -136,13 +148,17 @@ export class DockerBackup {
       }
     }
   }
-  restore(directory, metadata) {
+  restore(directory, metadata, full = false) {
     const owner = randomUUID(), name = `pizza-backup-restore-${owner}`
+    const stage = full ? 'restore_' + owner.replaceAll('-', '') : 'postgres'
+    const temporaryPassword = randomUUID()
     let container, volume
     try {
       container = this.run(['create', '--label', `pizza.backup-test=${owner}`, '--pull=never', '--network=none', '--read-only',
         '--tmpfs', '/var/lib/postgresql/data:rw', '--tmpfs', '/var/run/postgresql:rw', '--tmpfs', '/tmp:rw',
-        '--env', 'POSTGRES_HOST_AUTH_METHOD=trust', metadata.postgres.image])
+        ...(full ? ['--env', 'POSTGRES_USER=' + stage, '--env', 'POSTGRES_DB=postgres', '--env', 'POSTGRES_PASSWORD',
+          '--env', 'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256'] : ['--env', 'POSTGRES_HOST_AUTH_METHOD=trust']), metadata.postgres.image],
+      { environment: full ? { POSTGRES_PASSWORD: temporaryPassword } : {} })
       this.run(['start', container])
       let ready = false
       for (let i = 0; i < 100; i++) {
@@ -152,8 +168,15 @@ export class DockerBackup {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
       }
       ensure(ready, 'ISOLATED_POSTGRES_NOT_READY')
-      this.run(['exec', container, 'createdb', '-U', 'postgres', 'backup_verify'])
+      if (full) {
+        const environment = { ...restoreEnvironment(metadata, verificationDatabase(metadata)), PGPASSWORD: temporaryPassword }
+        this.run(['run', '--rm', '--pull=never', '--network=container:' + container, '--read-only', '--env', 'PGUSER=' + stage,
+          ...Object.keys(environment).flatMap(key => ['--env', key]), '--mount', 'type=bind,src=' + directory + ',dst=/backup,readonly',
+          '--entrypoint', 'sh', metadata.postgres.image, '-ec', fullRestore], { environment, discardOutput: true })
+      } else {
+        this.run(['exec', container, 'createdb', '-U', 'postgres', 'backup_verify'])
       this.run(['exec', '-i', container, 'pg_restore', '-U', 'postgres', '-d', 'backup_verify', '--no-owner', '--no-acl', '--exit-on-error'], { input: join(directory, 'postgres.dump') })
+      }
       volume = this.run(['volume', 'create', '--label', `pizza.backup-test=${owner}`, name])
       this.run(['run', '--rm', '--pull=never', '--network=none', '--read-only', '--user=0', '--cap-drop=ALL', '--cap-add=DAC_OVERRIDE',
         '--label', `pizza.backup-test=${owner}`, '--mount', `type=volume,src=${volume},dst=/restore`,

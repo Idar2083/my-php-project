@@ -15,6 +15,11 @@ Schedule::command('payments:sync')
     ->onOneServer()
     ->withoutOverlapping(2);
 
+Schedule::command('catalog:search-reconcile --dispatch')
+    ->everyFifteenMinutes()
+    ->onOneServer()
+    ->withoutOverlapping(15);
+
 if (app()->providerIsLoaded(TelescopeServiceProvider::class)) {
     Schedule::command('telescope:prune --hours=24')
         ->everyMinute()

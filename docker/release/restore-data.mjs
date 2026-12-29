@@ -1,8 +1,10 @@
 import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { fullRestore, restoreEnvironment } from './postgres-backup.mjs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { ensure, digest } from './backup-format.mjs'
+import { ensure, digest, savePlan, readJson } from './backup-format.mjs'
 import { jsonHash } from './coordinator.mjs'
 import { descriptor, ReleaseRuntime } from './release-runtime.mjs'
 
@@ -69,13 +71,24 @@ export class RestoreData extends ReleaseRuntime {
     const p = this.plan, backup = this.driver.backup
     this.guard()
     for (const name of Object.values(p.volumes)) this.volume(name)
-    const env = { POSTGRES_USER: 'restore_' + p.id.slice(0, 24), POSTGRES_DB: 'postgres', POSTGRES_PASSWORD: p.database.password,
-      PGUSER: 'restore_' + p.id.slice(0, 24), PGPASSWORD: p.database.password, PGHOST: '127.0.0.1',
-      RECOVERY_DB_USER: p.database.user, RECOVERY_DB_NAME: p.database.name, RECOVERY_DB_PASSWORD: p.database.password }
-    const envPath = join(this.directory, 'restore.env')
-    const contents = Object.entries(env).map(([key, value]) => { ensure(typeof value === 'string' && value && !/[\r\n\0]/.test(value), 'RESTORE_ENV_UNSUPPORTED');return key + '=' + value + '\n' }).join('')
-    if (fs.existsSync(envPath)) ensure(fs.readFileSync(envPath, 'utf8') === contents, 'RESTORE_ENV_CHANGED')
-    else fs.writeFileSync(envPath, contents, { flag: 'wx', mode: 0o600, flush: true })
+    const stage = 'restore_' + p.id.slice(0, 24)
+    const secretPath = join(this.directory, 'stage-password.json')
+    if (!fs.existsSync(secretPath)) savePlan(secretPath, this.directory, randomUUID())
+    const password = readJson(secretPath)
+    ensure(typeof password === 'string' && /^[0-9a-f-]{36}$/.test(password), 'RESTORE_STAGE_SECRET_CHANGED')
+    const writeEnv = (file, values) => {
+      const path = join(this.directory, file)
+      const body = Object.entries(values).map(([key, value]) => {
+        ensure(typeof value === 'string' && !/[\r\n\0]/.test(value), 'RESTORE_ENV_UNSUPPORTED')
+        return key + '=' + value + '\n'
+      }).join('')
+      if (fs.existsSync(path)) ensure(fs.readFileSync(path, 'utf8') === body, 'RESTORE_ENV_CHANGED')
+      else fs.writeFileSync(path, body, { flag: 'wx', mode: 0o600, flush: true })
+      return path
+    }
+    const envPath = writeEnv('stage.env', { POSTGRES_USER: stage, POSTGRES_DB: 'postgres', POSTGRES_PASSWORD: password,
+      POSTGRES_INITDB_ARGS: '--auth-host=scram-sha-256' })
+    const workerEnv = writeEnv('restore.env', { ...(p.resetCatalog && { RECOVERY_RESET_CATALOG: 'yes' }), PGUSER: stage, PGPASSWORD: password, ...restoreEnvironment(p.metadata, p.database) })
     // A staged database must finish its shutdown/checkpoint. Do not inherit a
     // daemon default as short as one second and then accept a forced stop.
     const pgArgs = ['--stop-timeout=30', '--network=none', '--env-file', envPath, '--mount', 'type=volume,src=' + p.volumes.postgres + ',dst=/var/lib/postgresql/data']
@@ -90,25 +103,8 @@ export class RestoreData extends ReleaseRuntime {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
       }
       ensure(ready, 'RESTORE_POSTGRES_TIMEOUT')
-      const sql = [
-        'set -eu',
-        'psql -X -v ON_ERROR_STOP=1 -d postgres -f /backup/globals.sql',
-        'test "$(psql -X -At -d postgres -c "SELECT count(*) FROM pg_tablespace WHERE spcname NOT IN (\'pg_default\',\'pg_global\')")" = 0',
-        'dropdb --if-exists --maintenance-db=template1 "$RECOVERY_DB_NAME"',
-        'createdb --maintenance-db=template1 --owner "$RECOVERY_DB_USER" "$RECOVERY_DB_NAME"',
-        'pg_restore --exit-on-error --dbname "$RECOVERY_DB_NAME" /backup/postgres.dump',
-        "psql -X -v ON_ERROR_STOP=1 -d postgres <<'SQL'",
-        '\\getenv recovery_user RECOVERY_DB_USER',
-        '\\getenv recovery_password RECOVERY_DB_PASSWORD',
-        'ALTER ROLE :"recovery_user" PASSWORD :\'recovery_password\';',
-        'SQL',
-        'test "$(psql -X -At -d postgres -c "SELECT count(*) FROM pg_roles WHERE rolcanlogin")" = 2',
-        'psql -X -v ON_ERROR_STOP=1 -d postgres -c "ALTER ROLE \\"$PGUSER\\" NOLOGIN"',
-      ].join('\n')
-      // Globals, ownership and ACL are restored, without ignoring SQL errors.
-      // Additional login roles/tablespaces are unsupported and fail in staging.
-      this.complete('database', this.task('database', p.metadata.postgres.image, 'sh', ['-ec', sql], [
-        '--network=container:' + pg.Id, '--env-file', envPath, '--mount', 'type=bind,src=' + p.backup_path + ',dst=/backup,readonly']))
+      this.complete('database', this.task('database', p.metadata.postgres.image, 'sh', ['-ec', fullRestore], [
+        '--network=container:' + pg.Id, '--env-file', workerEnv, '--mount', 'type=bind,src=' + p.backup_path + ',dst=/backup,readonly']))
       this.complete('files', this.task('files', p.utility_image, 'php', ['/snapshot.php', 'restore-test'], [
         '--network=none', '--read-only', '--user=0', '--cap-drop=ALL', '--cap-add=DAC_OVERRIDE',
         '--mount', 'type=volume,src=' + p.volumes.minio + ',dst=/restore', '--mount', 'type=bind,src=' + p.backup_path + ',dst=/backup,readonly',

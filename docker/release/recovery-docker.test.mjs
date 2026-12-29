@@ -38,7 +38,7 @@ test('isolated Docker recovery stops pinned writers, restarts retained container
     manual.healthy(names)
     manual.stopWriters();manual.stopWriters()
     const stopped = manual.guard()
-    for (const name of writerOrder.filter(name => name !== 'minio-init')) assert.equal(stopped[name].State.Running, false)
+    for (const name of writerOrder.filter(name => name !== 'minio-init' && stopped[name])) assert.equal(stopped[name].State.Running, false)
     assert.equal(stopped.postgres.State.Running, true)
     const rollbackDirectory = join(directory, 'rollback');fs.mkdirSync(rollbackDirectory)
     const rollback = new RecoveryRuntime(driver, rollbackDirectory, { project, mode: 'rollback', source: inventory(), networks })

@@ -286,3 +286,33 @@ test('release.sh bootstrap reaches the CLI without an import cycle and sanitizes
   assert.equal((result.stdout + result.stderr).includes('secret-canary'), false)
   assert.equal(fs.existsSync(join(directory, 'state.json')), false)
 }))
+
+test('prepared bootstrap validates its never-started target placeholders before launching the isolated migrator', () => fixture(directory => {
+  const compose = read(directory).compose
+  compose.postgresCredentials = { version: 1, source: { mode: 'legacy' }, target: {
+    mode: 'prepared', runtime_password: 'reserved-runtime', migrator_password: 'reserved-migrator', catalog_worker_password: 'reserved-catalog',
+  } }
+  change(directory, { compose, fail: 'start:php' })
+  const result = execute(directory)
+  assert.equal(result.status, 1)
+  assert.equal(state(directory).operation.phase, 'starting', result.stderr)
+  const { containers } = read(directory)
+  assert.ok(containers['release-migration'].Config.Env.includes('DB_PASSWORD=reserved-migrator'))
+  assert.equal(containers.php.Config.Labels['pizza.postgres-credentials'], 'prepared')
+  assert.ok(containers.php.Config.Env.includes('DB_PASSWORD=public-fixture'))
+  assert.ok(!containers.php.Config.Env.some(entry => entry.includes('reserved-')))
+  const model = fs.readFileSync(join(directory, 'bootstrap', 'compose.json'), 'utf8')
+  assert.doesNotMatch(model, /reserved-runtime|reserved-migrator|reserved-catalog/)
+}))
+
+test('Elasticsearch on fresh bootstrap remains the acknowledged source during first release', () => fixture(directory => {
+  const { compose } = read(directory)
+  compose.services.elasticsearch = { image: 'docker.elastic.co/elasticsearch/elasticsearch:9.6.0@sha256:' + 'a'.repeat(64),
+    healthcheck: { test: ['CMD', 'true'] }, volumes: [{ type: 'volume', source: 'es', target: '/usr/share/elasticsearch/data' }] }
+  compose.volumes.es = { name: compose.name + '_es' }
+  change(directory, { compose })
+  const result = execute(directory)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(read(directory).calls.filter(call => call === 'create:elasticsearch').length, 1)
+  assert.deepEqual(state(directory).current, manifest)
+}))

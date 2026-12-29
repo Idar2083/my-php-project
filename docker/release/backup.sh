@@ -2,7 +2,7 @@
 set -eu
 fail() { echo 'Backup command failed: check arguments, paths and operation lock.' >&2; exit 1; }
 case "${1-}" in
-    preflight|verify|restore-test) [ "$#" -eq 4 ] || fail ;;
+    preflight|verify|restore-test|restore-test-full) [ "$#" -eq 4 ] || fail ;;
     create) [ "$#" -eq 5 ] || fail ;;
     *) fail ;;
 esac

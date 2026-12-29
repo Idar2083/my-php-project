@@ -44,7 +44,7 @@ test('real custom dump/globals and offline MinIO restore use only isolated resou
     const phpImage=docker('image','inspect',process.env.BACKUP_TEST_PHP_IMAGE || 'pizza-background-check:audit-eb7383641a1a-9e67bdf247c5','--format','{{.Id}}')
     const bundle = join(root, 'bundle')
     fs.mkdirSync(bundle, { mode: 0o700 })
-    for (const name of ['backup-docker.mjs', 'backup-format.mjs', 'minio-snapshot.php', 'minio-service-check.php']) {
+    for (const name of ['backup-docker.mjs', 'backup-format.mjs', 'postgres-backup.mjs', 'minio-snapshot.php', 'minio-service-check.php']) {
       const file = join(bundle, name)
       fs.writeFileSync(file, fs.readFileSync(new URL(name, import.meta.url)), { mode: 0o600 })
     }

@@ -455,7 +455,7 @@ test('check validates the real three-file Compose bundle without a daemon or loc
     const values = {
       APP_URL: 'https://pizza.example.test', APP_KEY: 'public-test', JWT_SECRET: 'public-test', POSTGRES_DB: 'test', POSTGRES_USER: 'test',
       POSTGRES_PASSWORD: 'public-test', DB_CONNECTION: 'pgsql', DB_HOST: 'postgres', DB_PORT: '5432',
-      DB_DATABASE: 'test', DB_USERNAME: 'test', DB_PASSWORD: 'public-test', REDIS_PASSWORD: 'public-test',
+      DB_DATABASE: 'test', DB_USERNAME: 'test', DB_PASSWORD: 'public-test', REDIS_PASSWORD: 'public-test', ELASTICSEARCH_PASSWORD: 'public-test',
       RABBITMQ_USER: 'test', RABBITMQ_PASSWORD: 'public-test', MINIO_ROOT_USER: 'test',
       MINIO_ROOT_PASSWORD: 'public-test', MINIO_APP_USER: 'app-test', MINIO_APP_PASSWORD: 'public-test-app',
       MINIO_BUCKET: 'reports', NGINX_PORT: '8080', PRODUCTS_CACHE_TTL: '3600',
@@ -532,8 +532,10 @@ test('status/check are read-only, bind images/project, sanitize errors and only 
     const config = { name: 'existing-production-project', services: Object.fromEntries(
       ['php', 'report-worker', 'outbox-worker', 'report-scheduler', 'nginx'].map(name => [name, {
         image: name === 'nginx' ? first.images.nginx : first.images.php,
-        environment: { APP_ENV: 'production', APP_DEBUG: 'false' },
+        environment: name === 'nginx' ? {} : { APP_ENV: 'production', APP_DEBUG: 'false', DB_CONNECTION: 'pgsql',
+          DB_HOST: 'postgres', DB_PORT: '5432', DB_DATABASE: 'pizza', DB_USERNAME: 'pizza', DB_PASSWORD: 'fixture' },
       }])) }
+    config.services.postgres = { environment: { POSTGRES_DB: 'pizza', POSTGRES_USER: 'pizza', POSTGRES_PASSWORD: 'fixture' } }
     config.services.minio = { image: 'registry.example.test/pizza/minio-community@sha256:' + 'e'.repeat(64) }
     config.services['minio-init'] = { image: 'registry.example.test/pizza/mc-community@sha256:' + 'f'.repeat(64) }
     fs.writeFileSync(join(directory, 'docker.config'), JSON.stringify(config))

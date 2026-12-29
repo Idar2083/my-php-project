@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
-import { ensure, readJson } from './backup-format.mjs'
+import { stoppedWriter, ensure, readJson } from './backup-format.mjs'
+import { checkMount } from './search-infrastructure.mjs'
 import { join } from 'node:path'
 import { applicationServices, descriptor, ReleaseRuntime } from './release-runtime.mjs'
 
@@ -14,7 +15,8 @@ export class RestoreRuntime extends ReleaseRuntime {
     for (const [field, actual] of [['command', item.Config.Cmd], ['entrypoint', item.Config.Entrypoint]]) {
       if (config[field]) ensure(isDeepStrictEqual(actual, config[field].map(value => String(value).replaceAll('$$', '$'))), 'RESTORE_COMMAND_CHANGED')
     }
-    if (applicationServices.includes(name)) ensure(item.Mounts.length === 0, 'RESTORE_APPLICATION_MOUNT')
+    if (applicationServices.includes(name) || name === 'catalog-worker') ensure(item.Mounts.length === 0, 'RESTORE_APPLICATION_MOUNT')
+    if (name === 'elasticsearch') checkMount(item, this.plan.volumes.elasticsearch)
     if (['postgres', 'minio'].includes(name)) {
       const destination = name === 'postgres' ? '/var/lib/postgresql/data' : '/data'
       const mounts = item.Mounts.filter(m => m.Destination === destination)
@@ -24,8 +26,11 @@ export class RestoreRuntime extends ReleaseRuntime {
   guard() {
     this.check()
     const inventory = this.inventory()
-    ensure(Object.keys(inventory).every(name => this.plan.source[name]), 'RESTORE_TOPOLOGY_CHANGED')
-    for (const [name, original] of Object.entries(this.plan.source)) {
+    const names = new Set(Object.keys(this.plan.source))
+    if (this.read('create-intent-catalog-worker')) names.add('catalog-worker')
+    ensure(Object.keys(inventory).every(name => names.has(name)), 'RESTORE_TOPOLOGY_CHANGED')
+    for (const name of names) {
+      const original = this.plan.source[name]
       const item = inventory[name], intent = this.read('create-intent-' + name), created = this.read('created-' + name)
       // A crash between Compose removing the old container and creating its
       // replacement is resumable only for the journaled service.
@@ -35,7 +40,7 @@ export class RestoreRuntime extends ReleaseRuntime {
       }
       const actual = descriptor(item)
       ensure(!item.State.Paused && !item.State.OOMKilled && !item.State.Dead && !item.State.Restarting && item.RestartCount === 0, 'RESTORE_UNSAFE_CONTAINER')
-      if (created || (intent && item.Id !== original.id)) {
+      if (created || (intent && item.Id !== original?.id)) {
         this.candidate(item, name)
         if (created) ensure(isDeepStrictEqual({ ...actual, running: false, started_at: '' }, { ...created, running: false, started_at: '' }), 'RESTORE_CONTAINER_CHANGED')
         else ensure(item.State.Status === 'created', 'RESTORE_UNTRACKED_START')
@@ -48,7 +53,7 @@ export class RestoreRuntime extends ReleaseRuntime {
       if (started) ensure(actual.running && actual.id === started.id && actual.started_at === started.started_at, 'RESTORE_CONTAINER_RESTARTED')
       if (created && !this.read('start-intent-' + name)) ensure(item.State.Status === 'created', 'RESTORE_UNTRACKED_START')
       if (name === 'release-migration') ensure(!item.State.Running, 'RESTORE_MIGRATION_STILL_RUNNING')
-      if (name !== 'release-migration') ensure(item.State.Running || (['created', 'exited'].includes(item.State.Status) && item.State.ExitCode === 0), 'RESTORE_UNSAFE_EXIT')
+      if (name !== 'release-migration') ensure(item.State.Running || (['created', 'exited'].includes(item.State.Status) && stoppedWriter(item)), 'RESTORE_UNSAFE_EXIT')
       ensure(isDeepStrictEqual(Object.keys(item.NetworkSettings.Networks).sort(), Object.keys(this.plan.networks).sort()), 'RESTORE_NETWORK_CHANGED')
       if (item.State.Running) for (const [network, id] of Object.entries(this.plan.networks)) ensure(item.NetworkSettings.Networks[network]?.NetworkID === id, 'RESTORE_NETWORK_CHANGED')
     }
@@ -68,6 +73,11 @@ export class RestoreRuntime extends ReleaseRuntime {
   launch() {
     this.migrationCompleted()
     this.create('postgres');this.start('postgres');this.healthy(['postgres', 'redis', 'rabbitmq'])
+    if (this.plan.volumes.elasticsearch) {
+      this.create('elasticsearch')
+      this.start('elasticsearch')
+      this.healthy(['elasticsearch'])
+    }
     this.create('minio')
     this.startApplication()
   }
